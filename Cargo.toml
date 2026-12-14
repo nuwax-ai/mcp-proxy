@@ -99,7 +99,7 @@ opentelemetry_sdk = "0.33"
 opentelemetry-otlp = { version = "0.33", features = ["grpc-tonic"] }
 tonic = "0.14"
 hostname = "0.4"
-uuid = { version = "1.28", features = ["v4", "v7"] }
+uuid = { version = "1.29", features = ["v4", "v7"] }
 rand = "0.10"
 log = "0.4"
 anyhow = "1.0"
@@ -129,7 +129,7 @@ utoipa = { version = "6", features = ["axum_extras", "chrono", "uuid"] }
 utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] }
 utoipa-scalar = { version = "0.4", features = ["axum"] }
 dashmap = "6.2"
-arc-swap = "1.9.3"
+arc-swap = "1.9.5"
 # Windows canonicalize 返回 \\?\ 扩展长度路径，子进程（mineru 等 Python CLI）不认——
 # dunce 返回普通绝对路径（Unix 行为等同 std）
 dunce = "1"
@@ -147,7 +147,7 @@ serde_with = "3.24"
 # voice-cli / mcp-sse-proxy 各自 0.12 inline（见各 Cargo.toml：rmcp trait 对齐 + 避免 0.13 的 aws-lc-rs
 # 令 STT 重二进制启动被 macOS jetsam SIGKILL）。0.13 default features 即 rustls（无 native TLS）。
 reqwest = { version = "0.13", features = ["json"] }
-http = "1.5"
+http = "1.6"
 aliyun-oss-rust-sdk = { version = "0.2", default-features = false, features = ["async"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 futures = "0.3"
