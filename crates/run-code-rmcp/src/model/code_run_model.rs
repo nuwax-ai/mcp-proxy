@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::future::Future;
 use tokio::{
-    io,
+    io::{self, AsyncWriteExt},
     time::{Duration, Sleep, sleep},
 };
 
@@ -220,8 +220,17 @@ const DEFAULT_TIMEOUT_SECS: u64 = 180;
 /// 语义，维持 kill_on_drop 仅终止直接子进程的现状（uv 在 Windows 不派生
 /// 中间进程，影响面小）。
 pub async fn run_command_with_timeout(
+    command: tokio::process::Command,
+    timeout_seconds: Option<u64>,
+) -> io::Result<std::process::Output> {
+    run_command_with_timeout_and_stdin(command, timeout_seconds, None).await
+}
+
+/// 执行子命令（可选通过 stdin 传入字节流），超时终止整个进程组。
+pub async fn run_command_with_timeout_and_stdin(
     mut command: tokio::process::Command,
     timeout_seconds: Option<u64>,
+    stdin_payload: Option<Vec<u8>>,
 ) -> io::Result<std::process::Output> {
     #[cfg(unix)]
     {
@@ -229,6 +238,11 @@ pub async fn run_command_with_timeout(
         command.process_group(0);
     }
     command.kill_on_drop(true);
+    if stdin_payload.is_some() {
+        command.stdin(std::process::Stdio::piped());
+    } else {
+        command.stdin(std::process::Stdio::null());
+    }
     // output() 会自动管道化，spawn+wait_with_output 不会——必须显式 piped，
     // 否则子进程输出直接打到终端，管道捕获为空
     command
@@ -236,11 +250,28 @@ pub async fn run_command_with_timeout(
         .stderr(std::process::Stdio::piped());
 
     let timeout = Duration::from_secs(timeout_seconds.unwrap_or(DEFAULT_TIMEOUT_SECS));
-    let child = command.spawn()?;
+    let mut child = command.spawn()?;
     // wait_with_output 会消耗 child，先捕获 pid（process_group(0) 下 pid 即 pgid）
     let pgid = child.id();
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(result) => result,
+
+    // 异步并发写入 stdin 并在写完后立即关闭（drop）管道，避免大参数写满内核缓冲区死锁
+    let stdin_task = stdin_payload.map(|payload| {
+        let stdin = child.stdin.take();
+        tokio::spawn(async move {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(&payload).await;
+                let _ = stdin.shutdown().await;
+            }
+        })
+    });
+
+    let result = tokio::time::timeout(timeout, child.wait_with_output()).await;
+    if let Some(handle) = stdin_task {
+        handle.abort();
+    }
+
+    match result {
+        Ok(output) => output,
         Err(_elapsed) => {
             kill_process_group(pgid);
             Err(io::Error::new(
@@ -272,6 +303,7 @@ fn kill_process_group(_pid: Option<u32>) {}
 /// 参数临时文件守卫：持有期间文件可用，任何退出路径（成功/失败/超时）的
 /// Drop 都会清理目录——替代旧模式 `std::mem::forget(TempDir)` + 手动删除
 /// （旧模式在错误/超时路径会泄漏含参数 JSON 的临时目录）。
+#[allow(dead_code)]
 pub struct ParamsTempFile {
     /// 仅存活守卫作用，不直接使用
     _dir: tempfile::TempDir,
@@ -279,6 +311,7 @@ pub struct ParamsTempFile {
     pub path: std::path::PathBuf,
 }
 
+#[allow(dead_code)]
 impl ParamsTempFile {
     pub fn create(params: &Value) -> Result<Self> {
         let dir = tempfile::TempDir::new()?;

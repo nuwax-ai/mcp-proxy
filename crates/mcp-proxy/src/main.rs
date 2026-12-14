@@ -3,7 +3,7 @@
 // 注意：这会影响所有 Windows 平台的运行，独立运行时也不会有控制台输出
 // 日志会写入文件（默认 ./logs/），可以通过日志文件查看运行状态
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use backtrace::Backtrace;
 use clap::Parser;
 use log::{error, info, warn};
@@ -19,8 +19,19 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::{EnvFilter, Layer as _};
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // 单线程最早入口：拦截内部 --landlock-exec 自执行模式（零 unsafe，不启动 Tokio）
+    run_code_rmcp::sandbox::try_handle_landlock_exec_from_args()?;
+    run_code_rmcp::sandbox::mark_self_exec_supported();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("初始化 Tokio 运行时失败")?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     // 在最早期注册 panic hook，确保 panic 信息一定输出到 stderr
     // 当作为 stdio 子进程运行时（如 mcp-proxy convert），父进程通过 stderr pipe 捕获此输出
     std::panic::set_hook(Box::new(|info| {

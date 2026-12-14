@@ -2,13 +2,15 @@
 use crate::{
     cache::CodeFileCache,
     model::{
-        CodeExecutor, CodeScriptExecutionResult, LanguageScript, ParamsTempFile, RunCode,
-        run_command_with_timeout,
+        CodeExecutor, CodeScriptExecutionResult, LanguageScript, RunCode,
+        run_command_with_timeout_and_stdin,
     },
     python_runner::parse_import,
+    sandbox::build_sandboxed_python_command,
 };
 use anyhow::{Context, Result};
 use log::{debug, error, info, warn};
+use std::ffi::OsString;
 use tokio::process::Command;
 
 #[derive(Default)]
@@ -95,37 +97,43 @@ impl RunCode for PythonRunner {
 
         let temp_path = run_code_script_file_tuple.1;
 
-        // 使用uv run命令执行Python脚本，提供隔离环境
-        let mut execute_command = Command::new("uv");
-        //还需要指定国内镜像地址,参考示例: uv run -s -p 3.13 d5ebe48b7d9da8cb835af6ef77b212921f9a44881fb232837b4dcc6ebecf9401.py --default-index https://mirrors.aliyun.com/pypi/simple
+        // 每次执行独占工作目录 / TMPDIR，退出（成功/失败/超时）即由 Drop 自动清理
+        let exec_workdir = tempfile::Builder::new()
+            .prefix("mcp-py-exec-")
+            .tempdir()
+            .context("创建 Python 独占临时工作目录失败")?;
+
+        // 使用 uv run -s 执行脚本，Linux 上按 MCP_SANDBOX_MODE 自动套用 Landlock 目录白名单
+        let uv_args = vec![
+            OsString::from("run"),
+            OsString::from("-s"),
+            OsString::from("--default-index"),
+            OsString::from(PYTHON_ACCELERATION_ADDRESS),
+            temp_path.as_os_str().to_os_string(),
+        ];
+
+        let mut execute_command =
+            build_sandboxed_python_command(&temp_path, exec_workdir.path(), uv_args)?;
         execute_command
-            .arg("run")
-            .arg("-s") // 明确指定作为脚本运行
-            // .arg("-p")
-            // .arg("3.13") // 指定Python解释器版本3.13
-            .arg("--default-index")
-            .arg(PYTHON_ACCELERATION_ADDRESS)
-            .arg(&temp_path)
+            .env("INPUT_JSON_FROM_STDIN", "1")
             .kill_on_drop(true);
 
-        // 处理参数：统一使用临时文件传递；守卫存续到函数结束，
-        // 成功/失败/超时任何退出路径都由 Drop 自动清理（旧的 forget+手动删除
-        // 模式会在错误路径泄漏含参数 JSON 的临时目录）
-        let _params_guard = if let Some(params) = params.as_ref() {
-            let temp = ParamsTempFile::create(params)?;
-            execute_command.env("INPUT_JSON_FILE", &temp.path);
-            debug!("使用临时文件传递参数，文件路径: {:?}", temp.path);
-            Some(temp)
-        } else {
-            // 没有参数时设置空对象
-            execute_command.env("INPUT_JSON", "{}");
-            None
+        // 统一通过 stdin 管道传递参数，避免含敏感字段的参数文件落盘到 /tmp
+        let stdin_payload = match params.as_ref() {
+            Some(value) => serde_json::to_vec(value).context("序列化 Python 输入参数失败")?,
+            None => b"{}".to_vec(),
         };
 
         info!("执行命令: {:?}", execute_command);
 
         // 进程组执行 + 超时组杀（覆盖 uv 拉起的 Python 孙进程）
-        let output = match run_command_with_timeout(execute_command, timeout_seconds).await {
+        let output = match run_command_with_timeout_and_stdin(
+            execute_command,
+            timeout_seconds,
+            Some(stdin_payload),
+        )
+        .await
+        {
             Ok(output) => output,
             Err(e) => {
                 error!("Python命令执行失败: {e:?}");

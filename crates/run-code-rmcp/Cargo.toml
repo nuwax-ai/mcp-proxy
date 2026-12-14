@@ -52,6 +52,10 @@ schemars = "1.2"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Linux 内核级目录沙箱（Landlock LSM，零 unsafe）
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+
 [[bin]]
 name = "script_runner"
 path = "src/script_runner.rs"

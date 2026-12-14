@@ -62,8 +62,18 @@ struct CodeArgs {
     params: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    run_code_rmcp::sandbox::try_handle_landlock_exec_from_args()?;
+    run_code_rmcp::sandbox::mark_self_exec_supported();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("初始化 Tokio 运行时失败")?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     // 解析命令行参数
     let cli = Cli::parse();
 

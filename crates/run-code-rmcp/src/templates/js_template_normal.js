@@ -21,21 +21,29 @@ console.log = function() {
     }
 };
 
-// 异步读取输入参数的函数
+// 异步读取输入参数的函数（优先 stdin，避免参数落盘）
 async function readInputParams() {
     let input = {};
     try {
-        const inputFile = Deno.env.get("INPUT_JSON_FILE");
-        if (inputFile) {
-            const inputJson = await Deno.readTextFile(inputFile);
-            input = JSON.parse(inputJson);
-            console.log("接收到的参数:", JSON.stringify(input));
+        if (Deno.env.get("INPUT_JSON_FROM_STDIN") === "1") {
+            const rawStdin = await new Response(Deno.stdin.readable).text();
+            if (rawStdin.trim().length > 0) {
+                input = JSON.parse(rawStdin);
+                console.log("接收到的参数:", JSON.stringify(input));
+            }
         } else {
-            // 兼容旧的环境变量方式
-            const inputJson = Deno.env.get("INPUT_JSON");
-            if (inputJson) {
+            const inputFile = Deno.env.get("INPUT_JSON_FILE");
+            if (inputFile) {
+                const inputJson = await Deno.readTextFile(inputFile);
                 input = JSON.parse(inputJson);
                 console.log("接收到的参数:", JSON.stringify(input));
+            } else {
+                // 兼容旧的环境变量方式
+                const inputJson = Deno.env.get("INPUT_JSON");
+                if (inputJson) {
+                    input = JSON.parse(inputJson);
+                    console.log("接收到的参数:", JSON.stringify(input));
+                }
             }
         }
     } catch (error) {

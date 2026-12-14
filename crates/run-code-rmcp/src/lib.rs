@@ -4,6 +4,7 @@ mod deno_runner;
 pub mod mcp;
 mod model;
 mod python_runner;
+pub mod sandbox;
 #[cfg(test)]
 mod tests;
 mod warm_up;

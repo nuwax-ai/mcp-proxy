@@ -5,15 +5,20 @@ use tokio::fs::{self, File, create_dir_all};
 use tokio::io::AsyncWriteExt;
 
 use crate::model::LanguageScript;
+const CACHE_TEMPLATE_VERSION: &str = "v2-stdin";
+
 ///针对用的代码，进行检测和缓存
 pub struct CodeFileCache;
 
 impl CodeFileCache {
     /// 检查代码文件缓存
     pub fn obtain_code_hash(code: &str) -> String {
-        // 使用BLAKE3计算哈希，更快速且安全
-        let hash = blake3::hash(code.as_bytes());
-        let hash_str = hash.to_hex().to_string();
+        // 混入模板协议版本，升级后避免命中旧模板缓存文件
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(CACHE_TEMPLATE_VERSION.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(code.as_bytes());
+        let hash_str = hasher.finalize().to_hex().to_string();
         info!("计算代码hash值: {}", hash_str);
         hash_str
     }
@@ -62,12 +67,12 @@ impl CodeFileCache {
             .await
             .with_context(|| "写入代码到缓存文件失败")?;
 
-        // 设置文件权限
+        // 设置文件权限（仅读，无需可执行位）
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mut perms = fs::metadata(&file_path).await?.permissions();
-            perms.set_mode(0o755); // rwxr-xr-x
+            perms.set_mode(0o644);
             fs::set_permissions(&file_path, perms).await?;
         }
 

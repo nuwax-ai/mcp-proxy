@@ -85,4 +85,5 @@ pub mod test_utils {
 
 pub mod js_tests;
 pub mod python_tests;
+pub mod sandbox_tests;
 pub mod ts_tests;
