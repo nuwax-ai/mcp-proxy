@@ -293,20 +293,22 @@ pub fn try_handle_landlock_exec_from_args() -> Result<()> {
     apply_landlock_and_exec(&spec)
 }
 
-/// 构建 Python (`uv run -s`) 的 Landlock 白名单规格。
+/// 构建 Python 解释器直接执行的 Landlock 白名单规格。
 ///
+/// 依赖同步（`uv add/sync --script`）已在受信任父进程完成；沙箱内直接执行解析出的 Python 解释器，
 /// 明确只授权：
 /// - 系统基础只读目录（`/usr`, `/lib*`, `/bin`, `/sbin`, `/etc`, `/sys/fs/cgroup`, 部分 `/proc/*`）
-/// - `uv` 可执行文件及配置目录
+/// - `uv` 缓存目录与托管 Python 目录均为 **只读（RO）**，彻底杜绝跨租户包/标准库投毒
 /// - **单个**目标脚本文件 `script_path`（绝不授权 `/tmp/code_cache` 目录）
-/// - 本次执行独占临时工作目录 `workdir`（RW）与 `uv` 缓存/Python 工具链目录（RW）
-/// - 标准空设备节点（`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/urandom`, `/dev/random`）
+/// - 唯一可写目录：本次执行独占临时工作目录 `workdir`（RW）及 `/dev/{null,zero,full}`
 ///
-/// 显式排除：`/app`（含 `/app/logs` 与 `/app/config.yml`）、`/tmp` 与 `/tmp/code_cache` 目录、`/root` 根目录、`/var`。
+/// 显式排除：`/app`（含 `/app/logs` 与 `/app/config.yml`）、`/tmp` 与 `/tmp/code_cache` 目录、
+/// `/root` 根目录、`/var`、`/proc/1/environ`。
 pub fn build_python_landlock_spec(
     script_path: &Path,
     workdir: &Path,
-    uv_args: Vec<OsString>,
+    python_program: &Path,
+    python_args: Vec<OsString>,
     mode: SandboxMode,
 ) -> Result<LandlockSpec> {
     let mut ro_paths: Vec<PathBuf> = Vec::new();
@@ -324,60 +326,47 @@ pub fn build_python_landlock_spec(
         .with_context(|| format!("规范化 Python 脚本路径失败: {}", script_path.display()))?;
     push_unique(&mut ro_paths, canonical_script);
 
-    // 解析 uv 可执行文件真实路径并授权其所在目录只读可执行
-    let uv_program = resolve_program_in_path("uv").unwrap_or_else(|| PathBuf::from("uv"));
-    if uv_program.is_absolute() {
-        let real_uv = std::fs::canonicalize(&uv_program).unwrap_or_else(|_| uv_program.clone());
-        if let Some(parent) = real_uv.parent() {
-            push_unique(&mut ro_paths, parent.to_path_buf());
+    // 授权目标 Python 解释器所在 venv / 目录只读可执行（注意：保留原路径给 exec 以维持 pyvenv.cfg 识别）
+    if python_program.is_absolute() {
+        if let Some(bin_dir) = python_program.parent() {
+            if let Some(venv_root) = bin_dir.parent()
+                && venv_root.join("pyvenv.cfg").is_file()
+            {
+                let real_venv =
+                    std::fs::canonicalize(venv_root).unwrap_or_else(|_| venv_root.to_path_buf());
+                push_unique(&mut ro_paths, real_venv);
+            } else {
+                let real_bin =
+                    std::fs::canonicalize(bin_dir).unwrap_or_else(|_| bin_dir.to_path_buf());
+                push_unique(&mut ro_paths, real_bin);
+            }
         }
-        if let Some(parent) = uv_program.parent() {
-            push_unique(&mut ro_paths, parent.to_path_buf());
+        if let Ok(real_py) = std::fs::canonicalize(python_program)
+            && let Some(real_parent) = real_py.parent()
+        {
+            push_unique(&mut ro_paths, real_parent.to_path_buf());
         }
     }
 
-    if let Some(home) = env_path("HOME") {
-        let local_bin = home.join(".local").join("bin");
-        if local_bin.exists() {
-            push_unique(&mut ro_paths, local_bin);
-        }
-        let uv_config = home.join(".config").join("uv");
-        if uv_config.exists() {
-            push_unique(&mut ro_paths, uv_config);
-        }
+    // uv 缓存目录（含隔离 venv 与第三方包）与托管 Python 目录一律仅只读，禁止任何租户篡改
+    if let Some(uv_cache) = resolve_uv_cache_dir()
+        && uv_cache.exists()
+    {
+        let real_cache = std::fs::canonicalize(&uv_cache).unwrap_or(uv_cache);
+        push_unique(&mut ro_paths, real_cache);
     }
 
-    // 独占工作目录 / TMPDIR（可读写可执行，供脚本与 uv 临时文件使用）
+    if let Some(uv_data) = resolve_uv_data_dir()
+        && uv_data.exists()
+    {
+        let real_data = std::fs::canonicalize(&uv_data).unwrap_or(uv_data);
+        push_unique(&mut ro_paths, real_data);
+    }
+
+    // 唯一可写目录：本次执行独占工作目录 / TMPDIR
     let canonical_workdir = std::fs::canonicalize(workdir)
         .with_context(|| format!("规范化独占工作目录失败: {}", workdir.display()))?;
     push_unique(&mut rw_paths, canonical_workdir);
-
-    // uv 缓存目录（存放按需拉取的第三方包与隔离 venv，不含用户源码）；
-    // 若默认目录不可写（如只读 HOME），不硬失败，由调用方回退到独占 workdir/.uv-cache
-    if let Some(uv_cache) = resolve_uv_cache_dir() {
-        match ensure_dir_exists(&uv_cache) {
-            Ok(()) => {
-                let real_cache = std::fs::canonicalize(&uv_cache).unwrap_or(uv_cache);
-                push_unique(&mut rw_paths, real_cache);
-            }
-            Err(e) => {
-                warn!("创建 uv 缓存目录失败，将在独占工作目录内回退: {e:#}");
-            }
-        }
-    }
-
-    // uv 托管 Python 工具链目录（可选，系统 python3 可用时允许不存在）
-    if let Some(uv_data) = resolve_uv_data_dir() {
-        match ensure_dir_exists(&uv_data) {
-            Ok(()) => {
-                let real_data = std::fs::canonicalize(&uv_data).unwrap_or(uv_data);
-                push_unique(&mut rw_paths, real_data);
-            }
-            Err(e) => {
-                warn!("创建 uv 数据目录失败，跳过白名单注册: {e:#}");
-            }
-        }
-    }
 
     for dev in SYSTEM_RW_DEVICES {
         let p = Path::new(dev);
@@ -390,16 +379,17 @@ pub fn build_python_landlock_spec(
         mode,
         ro_paths,
         rw_paths,
-        program: uv_program.into_os_string(),
-        args: uv_args,
+        program: python_program.as_os_str().to_os_string(),
+        args: python_args,
     })
 }
 
-/// 为 Python (`uv run -s`) 构造已应用环境清洗、独占工作目录和（按平台/模式）Landlock 封装的 `tokio::process::Command`
+/// 为 Python 脚本构造已应用环境清洗、独占工作目录和（按平台/模式）Landlock 封装的 `tokio::process::Command`
 pub fn build_sandboxed_python_command(
     script_path: &Path,
     workdir: &Path,
-    uv_args: Vec<OsString>,
+    python_program: &Path,
+    python_args: Vec<OsString>,
 ) -> Result<Command> {
     let mode = SandboxMode::from_env()?;
 
@@ -410,9 +400,11 @@ pub fn build_sandboxed_python_command(
     };
 
     if !should_wrap {
-        let mut cmd = Command::new("uv");
-        cmd.args(&uv_args).current_dir(workdir);
+        let mut cmd = Command::new(python_program);
+        cmd.args(&python_args).current_dir(workdir);
         apply_sanitized_env(&mut cmd, workdir);
+        apply_venv_env(&mut cmd, python_program);
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1");
         return Ok(cmd);
     }
 
@@ -423,15 +415,17 @@ pub fn build_sandboxed_python_command(
             );
         }
         warn!(
-            "当前进程未注册 --landlock-exec 入口（例如库单元测试），按 auto 模式直接调用 uv（可设置 {SANDBOX_HELPER_BIN_ENV} 启用 Landlock）"
+            "当前进程未注册 --landlock-exec 入口（例如库单元测试），按 auto 模式直接调用 Python（可设置 {SANDBOX_HELPER_BIN_ENV} 启用 Landlock）"
         );
-        let mut cmd = Command::new("uv");
-        cmd.args(&uv_args).current_dir(workdir);
+        let mut cmd = Command::new(python_program);
+        cmd.args(&python_args).current_dir(workdir);
         apply_sanitized_env(&mut cmd, workdir);
+        apply_venv_env(&mut cmd, python_program);
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1");
         return Ok(cmd);
     };
 
-    let spec = build_python_landlock_spec(script_path, workdir, uv_args, mode)?;
+    let spec = build_python_landlock_spec(script_path, workdir, python_program, python_args, mode)?;
     debug!(
         "Python Landlock 封装: helper={}, mode={}, ro={}, rw={}",
         helper_bin.display(),
@@ -443,12 +437,30 @@ pub fn build_sandboxed_python_command(
     let mut cmd = Command::new(&helper_bin);
     cmd.args(spec.to_helper_args()).current_dir(workdir);
     apply_sanitized_env(&mut cmd, workdir);
-    // 若默认 uv 缓存目录未能创建（如只读 HOME），显式指向独占工作目录内的子目录
-    let default_cache_ready = resolve_uv_cache_dir().is_some_and(|dir| dir.is_dir());
-    if !default_cache_ready {
-        cmd.env("UV_CACHE_DIR", workdir.join(".uv-cache"));
-    }
+    apply_venv_env(&mut cmd, python_program);
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1");
     Ok(cmd)
+}
+
+/// 若解释器位于虚拟环境内，按 `uv run` 同口径设置 `VIRTUAL_ENV` 并将 `<venv>/bin` 前置到 `PATH`
+fn apply_venv_env(command: &mut Command, python_program: &Path) {
+    let Some(bin_dir) = python_program.parent() else {
+        return;
+    };
+    let Some(venv_root) = bin_dir.parent() else {
+        return;
+    };
+    if !venv_root.join("pyvenv.cfg").is_file() {
+        return;
+    }
+    command.env("VIRTUAL_ENV", venv_root);
+    let mut paths = vec![bin_dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    if let Ok(joined) = std::env::join_paths(paths) {
+        command.env("PATH", joined);
+    }
 }
 
 fn push_unique(list: &mut Vec<PathBuf>, path: PathBuf) {
@@ -463,7 +475,7 @@ fn env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn resolve_uv_cache_dir() -> Option<PathBuf> {
+pub(crate) fn resolve_uv_cache_dir() -> Option<PathBuf> {
     if let Some(dir) = env_path("UV_CACHE_DIR") {
         return Some(dir);
     }
@@ -473,7 +485,7 @@ fn resolve_uv_cache_dir() -> Option<PathBuf> {
     env_path("HOME").map(|home| home.join(".cache").join("uv"))
 }
 
-fn resolve_uv_data_dir() -> Option<PathBuf> {
+pub(crate) fn resolve_uv_data_dir() -> Option<PathBuf> {
     if let Some(dir) = env_path("UV_PYTHON_INSTALL_DIR") {
         return Some(dir);
     }
@@ -483,15 +495,7 @@ fn resolve_uv_data_dir() -> Option<PathBuf> {
     env_path("HOME").map(|home| home.join(".local").join("share").join("uv"))
 }
 
-fn ensure_dir_exists(dir: &Path) -> Result<()> {
-    if !dir.exists() {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("创建沙箱白名单目录失败: {}", dir.display()))?;
-    }
-    Ok(())
-}
-
-fn resolve_program_in_path(program: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_program_in_path(program: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(program);
@@ -696,7 +700,8 @@ mod tests {
         let spec = build_python_landlock_spec(
             &script_file,
             workdir.path(),
-            vec![OsString::from("run"), OsString::from("-s")],
+            Path::new("/usr/bin/python3"),
+            vec![OsString::from("-B"), script_file.as_os_str().to_os_string()],
             SandboxMode::Auto,
         )
         .unwrap();
@@ -711,6 +716,24 @@ mod tests {
         assert!(!spec.ro_paths.contains(&canonical_other));
         assert!(!spec.rw_paths.contains(&canonical_cache_dir));
         assert!(spec.rw_paths.contains(&canonical_workdir));
+
+        // 共享 uv 缓存与托管 Python 绝不能出现在 rw_paths（防止跨租户包/标准库投毒）
+        if let Some(uv_cache) = resolve_uv_cache_dir() {
+            let real = std::fs::canonicalize(&uv_cache).unwrap_or(uv_cache);
+            assert!(
+                !spec.rw_paths.contains(&real),
+                "uv 缓存目录绝不能授予写权限: {}",
+                real.display()
+            );
+        }
+        if let Some(uv_data) = resolve_uv_data_dir() {
+            let real = std::fs::canonicalize(&uv_data).unwrap_or(uv_data);
+            assert!(
+                !spec.rw_paths.contains(&real),
+                "uv 托管 Python 目录绝不能授予写权限: {}",
+                real.display()
+            );
+        }
 
         for forbidden in [
             Path::new("/app"),

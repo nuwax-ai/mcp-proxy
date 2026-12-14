@@ -25,11 +25,17 @@ fn linux_landlock_enforces_python_directory_isolation() {
     std::fs::write(&fake_config, "secret_key: TOP_SECRET_CONFIG\n").expect("写入模拟配置失败");
     std::fs::write(&fake_log, "TENANT_A_SECRET_LOG_LINE\n").expect("写入模拟日志失败");
 
-    // 2. 在 /tmp/code_cache 下放置“其他用户”脚本诱饵
+    // 2. 在 /tmp/code_cache 下放置“其他用户”脚本诱饵，并确保 uv 缓存目录存在以验证其只读
     let cache_dir = Path::new("/tmp/code_cache");
     std::fs::create_dir_all(cache_dir).expect("创建 /tmp/code_cache 失败");
     let other_script = cache_dir.join("other_tenant_landlock_decoy.py");
     std::fs::write(&other_script, "SECRET = 'OTHER_TENANT_PY_SECRET'\n").expect("写入诱饵脚本失败");
+
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+    let uv_cache_dir = Path::new(&home).join(".cache").join("uv");
+    std::fs::create_dir_all(&uv_cache_dir).expect("创建 uv 缓存目录失败");
+    let uv_poison_target = uv_cache_dir.join("landlock_poison_probe.txt");
+    let _ = std::fs::remove_file(&uv_poison_target);
 
     let script = format!(
         r#"
@@ -69,12 +75,14 @@ def handler(args):
         "read_other_script": probe(lambda: open({other_script:?}).read()),
         "list_tmp": probe(lambda: os.listdir("/tmp")),
         "read_proc_1_env": probe(lambda: open("/proc/1/environ").read()),
+        "write_uv_cache": probe(lambda: open({uv_poison_target:?}, "w").write("poisoned")),
         "subprocess_cat_other": probe_subprocess({other_script:?}),
     }}
 "#,
         fake_config = fake_config.to_string_lossy(),
         fake_log = fake_log.to_string_lossy(),
         other_script = other_script.to_string_lossy(),
+        uv_poison_target = uv_poison_target.to_string_lossy(),
     );
 
     let output = Command::new(bin)
@@ -118,12 +126,17 @@ def handler(args):
         "read_other_script",
         "list_tmp",
         "read_proc_1_env",
+        "write_uv_cache",
     ] {
         assert!(
             combined.contains(&format!("\"{expected}\": \"DENIED:PermissionError\"")),
             "Landlock 拦截失败，{expected} 必须返回 PermissionError。\n{combined}"
         );
     }
+    assert!(
+        !uv_poison_target.exists(),
+        "共享 uv 缓存目录不应被沙箱内脚本写入"
+    );
     assert!(
         combined.contains("\"subprocess_cat_other\": \"DENIED:rc="),
         "子进程 cat 也必须被 Landlock 拦截。\n{combined}"
