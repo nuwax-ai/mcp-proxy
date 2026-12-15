@@ -86,27 +86,32 @@ pub const INDEXTTS_HIFI_REPO: &str = "AEmotionStudio/lavasr-models";
 pub const INDEXTTS_HIFI_REVISION: &str = "291b7810dcd42e111b114fcc6cf07d0d021b9bea";
 pub const INDEXTTS_HIFI_FILE: &str = "enhancer_v2/model.safetensors";
 
-/// 与 index-tts-rs-core `candidate_hf_hub_roots()` 相同的优先级：第一个 root 即引擎会优先命中的 root。
-fn hifi_hub_root() -> Option<PathBuf> {
+/// 与 index-tts-rs-core `candidate_hf_hub_roots()` 完全相同的优先级与顺序
+/// （`HF_HUB_CACHE` → `HF_HOME/hub` → `~/.cache/huggingface/hub`）；`resolve_hifi_weights()` 会
+/// 依次查找第一个存在的 snapshot 文件，所以我们判断“已就绪”也必须查全部 roots，而下载落到第一个 root。
+fn hifi_hub_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
     if let Ok(v) = std::env::var("HF_HUB_CACHE")
         && !v.trim().is_empty()
     {
-        return Some(PathBuf::from(v));
+        roots.push(PathBuf::from(v));
     }
     if let Ok(v) = std::env::var("HF_HOME")
         && !v.trim().is_empty()
     {
-        return Some(PathBuf::from(v).join("hub"));
+        roots.push(PathBuf::from(v).join("hub"));
     }
-    std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.trim().is_empty())
-        .map(|h| {
+    if let Ok(h) = std::env::var("HOME")
+        && !h.trim().is_empty()
+    {
+        roots.push(
             PathBuf::from(h)
                 .join(".cache")
                 .join("huggingface")
-                .join("hub")
-        })
+                .join("hub"),
+        );
+    }
+    roots
 }
 
 /// enhancer 在给定 hub root 下的固定 snapshot 路径（与引擎的 `resolve_hifi_weights` layout 一致）。
@@ -118,12 +123,36 @@ fn hifi_path_in_root(root: &Path) -> PathBuf {
 }
 
 /// 当前环境下 48 kHz enhancer 是否已就绪（供 `model list` / 下载 early-exit 判定）。
+/// 与引擎一致：任意候选 root 的固定 snapshot 路径有该文件即可。
 #[must_use]
 pub fn is_indextts_hifi_present() -> bool {
-    hifi_hub_root().is_some_and(|root| {
-        let p = hifi_path_in_root(&root);
-        p.is_file() && p.metadata().is_ok_and(|md| md.len() > 0)
-    })
+    hifi_hub_roots()
+        .into_iter()
+        .map(|root| hifi_path_in_root(&root))
+        .any(|p| p.is_file() && p.metadata().is_ok_and(|md| md.len() > 0))
+}
+
+/// `model remove tensa-indextts` 时清理 enhancer（跨所有候选 root，返回删除的字节数）。
+pub fn remove_indextts_hifi() -> Result<u64, VoiceCliError> {
+    let mut removed = 0_u64;
+    for root in hifi_hub_roots() {
+        let path = hifi_path_in_root(&root);
+        if !path.is_file() {
+            continue;
+        }
+        let size = path.metadata().map(|md| md.len()).unwrap_or(0);
+        std::fs::remove_file(&path)
+            .map_err(|e| VoiceCliError::Model(format!("remove {}: {e}", path.display())))?;
+        removed += size;
+        // 仅清理空目录（snapshot 目录可能还有 config.yaml 等，失败忽略）
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir(dir);
+            if let Some(snapshot) = dir.parent() {
+                let _ = std::fs::remove_dir(snapshot);
+            }
+        }
+    }
+    Ok(removed)
 }
 
 /// 下载 IndexTTS 48 kHz enhancer 到引擎能读到的 HF cache 位置（支持 `.part` 续传）。
@@ -132,9 +161,9 @@ async fn ensure_indextts_hifi(
     endpoint: &str,
     report: &mut DownloadReport,
 ) -> Result<(), VoiceCliError> {
-    let root = hifi_hub_root().ok_or_else(|| {
+    let root = hifi_hub_roots().into_iter().next().ok_or_else(|| {
         VoiceCliError::Model(
-            "IndexTTS 48 kHz enhancer 需要 HF hub cache 路径：请设置 HF_HUB_CACHE 或 HF_HOME             （或确保 HOME 存在，默认用 ~/.cache/huggingface/hub）"
+            "IndexTTS 48 kHz enhancer 需要 HF hub cache 路径：请设置 HF_HUB_CACHE 或 HF_HOME（或确保 HOME 存在，默认用 ~/.cache/huggingface/hub）"
                 .to_owned(),
         )
     })?;

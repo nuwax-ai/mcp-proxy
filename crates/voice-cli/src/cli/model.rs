@@ -187,15 +187,29 @@ pub async fn handle_model_validate(config: &Config) -> crate::Result<()> {
 pub async fn handle_model_remove(config: &Config, model_name: &str) -> crate::Result<()> {
     info!("Removing model: {}", model_name);
 
-    // tensa 模型：删除整个 snapshot 目录
+    // tensa 模型：删除整个 snapshot 目录；indextts 还要清掉独立仓库的 48k enhancer
     if let Some(m) = crate::services::tensa_model_service::find_manifest(model_name) {
         let target = crate::services::tensa_model_service::target_dir(config, m);
-        if !target.is_dir() {
+        let mut removed_any = false;
+        if target.is_dir() {
+            std::fs::remove_dir_all(&target)
+                .map_err(|e| VoiceCliError::Model(format!("remove {}: {e}", target.display())))?;
+            removed_any = true;
+        }
+        if m.id == crate::services::tensa_model_service::TENSA_INDEXTTS.id {
+            let hifi_bytes = crate::services::tensa_model_service::remove_indextts_hifi()?;
+            if hifi_bytes > 0 {
+                info!(
+                    "Removed IndexTTS 48 kHz enhancer ({:.1} MB) from HF hub cache",
+                    hifi_bytes as f64 / 1e6
+                );
+                removed_any = true;
+            }
+        }
+        if !removed_any {
             warn!("Model '{}' is not downloaded", model_name);
             return Ok(());
         }
-        std::fs::remove_dir_all(&target)
-            .map_err(|e| VoiceCliError::Model(format!("remove {}: {e}", target.display())))?;
         info!(
             "Successfully removed model: {} ({})",
             model_name,

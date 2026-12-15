@@ -123,7 +123,7 @@ device="NVIDIA GeForce RTX 3090"`，tensa 集成脚本 16/16 通过；同二进�
 `AEmotionStudio/lavasr-models` enhancer（57 MB）：`model download tensa-indextts` 会自动一并拉到引擎
 读取的 HF hub cache 固定 revision 路径（`HF_HUB_CACHE` → `HF_HOME/hub` → `~/.cache/huggingface/hub`）；
 `model list` 会显示 `48k enhancer ✓/○`。已下过主模型但缺 enhancer 时，重跑 `model download tensa-indextts`
-会补拉。
+会补拉；`model remove tensa-indextts` 会一并清理 HF cache 里的 enhancer（所有候选 root 都查）。
 
 ## 7. 已知差异
 
