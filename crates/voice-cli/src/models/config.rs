@@ -770,14 +770,20 @@ impl Default for SttEngineConfig {
     }
 }
 
-/// 流式引擎（与批量 [`SttBackend`] 解耦）。目前仅 whisper 支持 LA2 真流式；
-/// sherpa/sensevoice 是离线模型（OfflineRecognizer），无流式能力。
+/// 流式引擎（与批量 [`SttBackend`] 解耦）。
+///
+/// **默认值随平台切换**：GPU 构建默认 [`StreamingEngine::Tensa`]（Cohere Transcribe 2，
+/// ~40–100× RT，"全量 buffer 周期重解码 + Local Agreement 2" 模拟流式），CPU 构建默认 `Whisper`
+/// （LA2 真流式）。sherpa/sensevoice 是离线模型（OfflineRecognizer），无流式能力。
 /// 加新流式引擎：此处加变体 + impl `Decoder` + `build_streaming_decoder` 加分支。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum StreamingEngine {
-    #[default]
+    #[cfg_attr(not(tensa_available), default)]
     Whisper,
+    /// tensa：Cohere Transcribe 2 离线模型 + 周期重解码（需 `cfg(tensa_available)` 构建）
+    #[cfg_attr(tensa_available, default)]
+    Tensa,
 }
 
 /// STT 流式配置（LA2 真流式）
@@ -809,7 +815,8 @@ pub struct StreamingConfig {
     /// sherpa/sensevoice 离线模型无流式能力。加新流式引擎见 `build_streaming_decoder`。
     #[serde(default)]
     pub engine: StreamingEngine,
-    /// 流式用的模型 id（whisper ggml 模型名，如 `large-v3`/`base`）。
+    /// 流式用的模型 id（whisper ggml 模型名，如 `large-v3`/`base`；**tensa 流式忽略此字段**，
+    /// 模型目录由 `whisper.engine.tensa.model_dir` 决定）。
     /// `None` = 回退 `whisper.default_model`（与批量 whisper 默认解耦：可单独指定流式模型）。
     #[serde(default)]
     pub model: Option<String>,
@@ -1472,6 +1479,14 @@ impl Config {
         if s.buffer_max_sec < 0.0 {
             return Err(crate::VoiceCliError::Config(
                 "streaming.buffer_max_sec must be >= 0".to_string(),
+            ));
+        }
+        if matches!(s.engine, StreamingEngine::Tensa) && !crate::tensa::is_available() {
+            return Err(crate::VoiceCliError::Config(
+                "whisper.streaming.engine=tensa，但当前构建未启用 tensa GPU 后端：macOS 请用 \
+                 `--features tensa`，Linux/NVIDIA 请用 `--features tensa-cuda` 重新编译，\
+                 或将 streaming.engine 改为 whisper（见 spec/TENSA_BACKEND_PLAN.md）"
+                    .to_string(),
             ));
         }
 

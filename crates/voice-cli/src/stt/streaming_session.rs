@@ -145,6 +145,7 @@ pub fn build_streaming_decoder(
     model_path: PathBuf,
     pool_size: usize,
     opts: SttTranscribeOptions,
+    tensa: crate::stt::tensa_engine::TensaStreamParams,
 ) -> Result<Arc<dyn Decoder>, SttError> {
     match engine {
         StreamingEngine::Whisper => Ok(Arc::new(WhisperDecoder {
@@ -153,6 +154,23 @@ pub fn build_streaming_decoder(
             pool_size,
             opts,
         })),
+        StreamingEngine::Tensa => {
+            #[cfg(tensa_available)]
+            {
+                let _ = (model_path, pool_size, opts);
+                Ok(Arc::new(crate::stt::tensa_engine::TensaDecoder {
+                    load_params: tensa.load_params,
+                    opts: tensa.opts,
+                }))
+            }
+            #[cfg(not(tensa_available))]
+            {
+                let _ = (model_id, model_path, pool_size, opts, tensa);
+                Err(SttError::InitFailed(
+                    crate::stt::tensa_engine::NOT_COMPILED_MSG.to_owned(),
+                ))
+            }
+        }
     }
 }
 

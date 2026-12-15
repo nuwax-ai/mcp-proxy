@@ -131,7 +131,28 @@ pub fn primary_language_subtag(raw: &str) -> String {
 }
 
 #[cfg(tensa_available)]
-mod gpu;
+pub(crate) mod gpu;
+#[cfg(tensa_available)]
+pub use gpu::TensaDecoder;
+
+/// 流式解码器构造参数（P3）：批量同款 load_params + 流式 per-request 参数。
+#[derive(Debug, Clone)]
+pub struct TensaStreamParams {
+    pub load_params: TensaAsrLoadParams,
+    pub opts: TensaRequestOptions,
+}
+
+/// 从 config 构造流式参数：模型目录同批量；语种取 `whisper.engine.default_language`；
+/// 模式取 config 默认（流式协议无 mode 字段）。
+pub fn stream_params_from_config(config: &Config) -> Result<TensaStreamParams, SttError> {
+    let load_params = match invocation_from_config(config)? {
+        SttInvocation::Tensa { load_params, .. } => load_params,
+        // invocation_from_config 只产出 Tensa 变体；防御未来改动
+        _ => return Err(SttError::InitFailed("expected Tensa invocation".into())),
+    };
+    let opts = request_options(config, config.whisper.engine.default_language.clone(), None);
+    Ok(TensaStreamParams { load_params, opts })
+}
 
 /// 已驻留的 tensa ASR 模型 id 列表（供 /health、/models；非 GPU 构建恒空）。
 #[must_use]
@@ -193,5 +214,20 @@ mod tests {
         assert_eq!(opts.mode, Some(TensaTranscriptMode::Clean));
         let opts = request_options(&cfg, None, Some(TensaTranscriptMode::Verbatim));
         assert_eq!(opts.mode, Some(TensaTranscriptMode::Verbatim));
+    }
+
+    #[test]
+    fn stream_params_share_model_dir_and_config_defaults() {
+        let cfg = Config::default();
+        let p = stream_params_from_config(&cfg).expect("stream params");
+        assert_eq!(
+            p.load_params.model_dir,
+            cfg.whisper
+                .engine
+                .tensa
+                .resolve_model_dir(&cfg.whisper.models_dir)
+        );
+        assert_eq!(p.opts.mode, Some(TensaTranscriptMode::Clean));
+        assert!(p.opts.language.is_none());
     }
 }

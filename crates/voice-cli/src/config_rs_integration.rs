@@ -112,7 +112,13 @@ impl ConfigRsLoader {
                 "tts.engine.backend",
                 "VOICE_CLI_TTS__ENGINE__BACKEND",
             );
-            Self::tensa_auto_fallback(&mut config, stt_explicit, tts_explicit);
+            let stream_explicit = Self::key_set_explicitly(
+                config_path,
+                env,
+                "whisper.streaming.engine",
+                "VOICE_CLI_WHISPER__STREAMING__ENGINE",
+            );
+            Self::tensa_auto_fallback(&mut config, stt_explicit, tts_explicit, stream_explicit);
         }
 
         // 6. Apply CLI overrides (highest priority)
@@ -158,8 +164,30 @@ impl ConfigRsLoader {
 
     /// 平台默认选中 tensa 但模型目录未就绪时回退到 CPU 引擎（warn 一条可操作的提示）。
     #[cfg(tensa_available)]
-    fn tensa_auto_fallback(config: &mut Config, stt_explicit: bool, tts_explicit: bool) {
-        use crate::models::config::{SttBackend, TtsBackend};
+    fn tensa_auto_fallback(
+        config: &mut Config,
+        stt_explicit: bool,
+        tts_explicit: bool,
+        stream_explicit: bool,
+    ) {
+        use crate::models::config::{StreamingEngine, SttBackend, TtsBackend};
+        // 同一份 Cohere 模型目录服务批量与流式：未就绪时两条路径一起回退（各自受显式配置约束）
+        let stt_model_ready = config
+            .whisper
+            .engine
+            .tensa
+            .resolve_model_dir(&config.whisper.models_dir)
+            .join("config.json")
+            .is_file();
+        if config.whisper.streaming.engine == StreamingEngine::Tensa
+            && !stt_model_ready
+            && !stream_explicit
+        {
+            tracing::warn!(
+                "whisper.streaming.engine 平台默认为 tensa 但模型未就绪且未显式配置：流式已自动回退 whisper"
+            );
+            config.whisper.streaming.engine = StreamingEngine::Whisper;
+        }
         if config.whisper.engine.backend == SttBackend::Tensa && !stt_explicit {
             let dir = config
                 .whisper

@@ -340,17 +340,21 @@ pub(super) fn to_transcribe_options(
     Ok(o)
 }
 
-/// `TranscribeResult` → HTTP `TranscriptionResponse`（含繁→简；词级时间戳原样透出）。
-pub(super) fn map_result(res: TranscribeResult, script: OutputScript) -> TranscriptionResponse {
-    let words: Vec<WordTimestamp> = res
-        .words
+/// 引擎词级时间戳 → HTTP `WordTimestamp`
+fn to_word_timestamps(res: &TranscribeResult) -> Vec<WordTimestamp> {
+    res.words
         .iter()
         .map(|w| WordTimestamp {
             start: w.start as f32,
             end: w.end as f32,
             text: w.text.clone(),
         })
-        .collect();
+        .collect()
+}
+
+/// `TranscribeResult` → HTTP `TranscriptionResponse`（含繁→简；词级时间戳原样透出）。
+pub(super) fn map_result(res: TranscribeResult, script: OutputScript) -> TranscriptionResponse {
+    let words = to_word_timestamps(&res);
     // 空白真值取自引擎完整文本（拉丁 subword / 数字 token 之间不误加空格）
     let tokens = attach_spacing(&res.text, &words);
     let mut segments = group_words_into_segments(
@@ -470,5 +474,64 @@ mod tests {
             Ok(_) => panic!("expected missing model dir to fail"),
         };
         assert!(matches!(err, SttError::ModelNotFound { .. }), "{err:?}");
+    }
+}
+
+// ===========================================================================
+// 流式解码器（P3）：全量 buffer 单次解码 + 词→段聚合，与 `WhisperDecoder` 同策略
+// ===========================================================================
+
+/// 流式 `Decoder` 实现（真实）。Cohere 离线模型无真流式：`StreamingSession` 按
+/// `streaming.decode_interval_sec` 周期性把当前全量 buffer 交给本解码器，Local Agreement 2 负责
+/// 稳定前缀提交——模型 ~40–100× RT，重解码开销可忽略。
+#[derive(Debug, Clone)]
+pub struct TensaDecoder {
+    pub load_params: TensaAsrLoadParams,
+    pub opts: TensaRequestOptions,
+}
+
+impl crate::stt::Decoder for TensaDecoder {
+    /// 握手期预热：加载模型到 GPU（阻塞；调用方在 spawn_blocking 内）
+    fn prepare(&self) -> Result<(), SttError> {
+        get_or_init_engine(
+            crate::stt::EngineKey::new(self.load_params.model_dir.display().to_string()),
+            &self.load_params,
+        )
+        .map(|_| ())
+    }
+
+    fn decode(
+        &self,
+        samples: &[f32],
+    ) -> Result<Vec<crate::stt::local_agreement::SttSegment>, SttError> {
+        let key = crate::stt::EngineKey::new(self.load_params.model_dir.display().to_string());
+        let pool = get_or_init_engine(key, &self.load_params)?;
+        let inst = pool.pick();
+        // try_lock：解码不可中断，超时会话的孤儿任务会持锁跑完；快速失败让客户端重试（同 whisper）
+        let actor = match inst.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(SttError::EngineBusy(
+                    "解码引擎忙（其它会话占用），请稍后重试".to_string(),
+                ));
+            }
+        };
+        let engine_opts = to_transcribe_options(&self.opts)?;
+        let res = actor.transcribe_blocking(samples, engine_opts)?;
+        let words = to_word_timestamps(&res);
+        let tokens = attach_spacing(&res.text, &words);
+        Ok(group_words_into_segments(
+            &tokens,
+            crate::stt::WORD_GAP_SEGMENT_S,
+            crate::stt::MAX_SEGMENT_DURATION_S,
+        )
+        .into_iter()
+        .map(|s| crate::stt::local_agreement::SttSegment {
+            start: s.start,
+            end: s.end,
+            text: s.text,
+        })
+        .collect())
     }
 }

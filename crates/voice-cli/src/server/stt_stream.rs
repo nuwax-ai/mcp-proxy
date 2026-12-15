@@ -43,7 +43,7 @@ struct StreamStartFrame {
     path = "/api/v1/stream/transcribe",
     tag = "流式转录",
     summary = "STT 流式 WebSocket（LocalAgreement 2 增量识别）",
-    description = "WebSocket 升级接口。连接后首帧发 JSON {type:\"start\",sample_rate?,language?,model?,initial_prompt?}；后续发 PCM s16le / 16k / mono 二进制帧；{type:\"stop\"} 或断开结束。服务端推 ready → partial → committed → done，**最终文本取 done.committed_total**。swagger 无法测 WebSocket，请用 wscat / python websockets 客户端（见 docs/API.md §4）。",
+    description = "WebSocket 升级接口。连接后首帧发 JSON {type:\"start\",sample_rate?,language?,model?,initial_prompt?}；后续发 PCM s16le / 16k / mono 二进制帧；{type:\"stop\"} 或断开结束。服务端推 ready → partial → committed → done，**最终文本取 done.committed_total**。引擎由 whisper.streaming.engine 决定：whisper（LA2 真流式）/ tensa（Cohere Transcribe 2，GPU 构建默认；周期重解码 + LA2，model/initial_prompt 字段忽略）。swagger 无法测 WebSocket，请用 wscat / python websockets 客户端（见 docs/API.md §4）。",
     responses(
         (status = 101, description = "Switching Protocols（WebSocket 升级成功）"),
         (status = 426, description = "Upgrade Required（客户端不支持 WebSocket）"),
@@ -59,20 +59,10 @@ pub async fn ws_transcribe_handler(
 async fn run_stream_session(socket: WebSocket, state: AppState) {
     let (mut sink, mut stream) = socket.split();
 
-    // 流式**恒走 whisper**（LA2 token 级真流式），与 `backend` **解耦**：
-    // - 批量（/transcribe）用 backend（可 fireredasr2/sensevoice/sherpa，准+标点）
-    // - 流式（本端点）只能 whisper（sherpa/sensevoice 是离线模型，无流式能力）
-    // 故 backend=fireredasr2 时批量走 fireredasr2、流式仍走 whisper，两不耽误，一个进程即可。
-    // （下方 model 解析 → get_or_init_whisper，本就独立于 backend。）
-    if !matches!(
-        state.config.whisper.engine.backend,
-        crate::models::config::SttBackend::Whisper
-    ) {
-        tracing::info!(
-            "流式端点：backend={:?} 非流式模型，流式恒走 whisper（与批量解耦）",
-            state.config.whisper.engine.backend
-        );
-    }
+    // 流式引擎由 `whisper.streaming.engine` 决定（与批量 `backend` **解耦**）：
+    // - `whisper`：LA2 token 级真流式
+    // - `tensa`：Cohere Transcribe 2 离线模型 + 全量 buffer 周期重解码 + LA2（GPU 构建默认）
+    // 故 backend=fireredasr2 时批量走 fireredasr2、流式按 streaming.engine 走，两不耽误。
 
     // 1. 等 start 帧（10s 超时）——所有失败路径都先推 error 事件再关闭
     //（客户端能区分"自己 JSON 写错/超时"与网络断开，观测性对齐 TTS 端点）
@@ -120,44 +110,90 @@ async fn run_stream_session(socket: WebSocket, state: AppState) {
 
     // 2. 流式引擎 + 模型解析（与批量 backend 解耦：流式用 whisper.streaming.engine/model）
     let streaming_cfg = state.config.whisper.streaming.clone();
-    // 模型优先级：请求帧 model > whisper.streaming.model > whisper.default_model
-    let model_id = start
-        .model
-        .or(streaming_cfg.model.clone())
-        .unwrap_or_else(|| state.config.whisper.default_model.clone());
-    if let Err(e) = state.model_service.ensure_model(&model_id).await {
-        let _ = send_event(
-            &mut sink,
-            StreamEvent::Error {
-                message: format!("模型加载失败: {e}"),
-            },
-        )
-        .await;
-        return;
-    }
-    let model_path = match state.model_service.get_model_path(&model_id) {
+    let engine = &state.config.whisper.engine;
+    // tensa 流式参数（仅在 streaming.engine=tensa 时真正使用；构造失败 → error 事件）
+    let tensa_stream = match crate::stt::tensa_engine::stream_params_from_config(&state.config) {
         Ok(p) => p,
         Err(e) => {
             let _ = send_event(
                 &mut sink,
                 StreamEvent::Error {
-                    message: format!("模型路径失败: {e}"),
+                    message: format!("tensa 流式参数解析失败: {e}"),
                 },
             )
             .await;
             return;
         }
     };
+    // 模型解析按引擎：whisper 走 model_service（可自动下载）；tensa 用 config 的模型目录
+    let (model_id, model_path) = match streaming_cfg.engine {
+        crate::models::config::StreamingEngine::Whisper => {
+            // 模型优先级：请求帧 model > whisper.streaming.model > whisper.default_model
+            let model_id = start
+                .model
+                .or(streaming_cfg.model.clone())
+                .unwrap_or_else(|| state.config.whisper.default_model.clone());
+            if let Err(e) = state.model_service.ensure_model(&model_id).await {
+                let _ = send_event(
+                    &mut sink,
+                    StreamEvent::Error {
+                        message: format!("模型加载失败: {e}"),
+                    },
+                )
+                .await;
+                return;
+            }
+            let model_path = match state.model_service.get_model_path(&model_id) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = send_event(
+                        &mut sink,
+                        StreamEvent::Error {
+                            message: format!("模型路径失败: {e}"),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+            };
+            (model_id, model_path)
+        }
+        crate::models::config::StreamingEngine::Tensa => {
+            // Fail Fast：模型目录缺失在 ready 之前暴露（prepare 还会加载模型）
+            let dir = tensa_stream.load_params.model_dir.clone();
+            if !dir.join("config.json").is_file() {
+                let _ = send_event(
+                    &mut sink,
+                    StreamEvent::Error {
+                        message: format!(
+                            "tensa STT 模型未就绪: {}（请下载 CohereLabs/cohere-transcribe-2.0-nano 或调整 whisper.engine.tensa.model_dir）",
+                            dir.display()
+                        ),
+                    },
+                )
+                .await;
+                return;
+            }
+            (dir.display().to_string(), dir)
+        }
+    };
 
-    let engine = &state.config.whisper.engine;
     let pool_size = engine.pool_size;
+    let start_language = start.language.clone();
     let opts = SttTranscribeOptions {
-        language: start.language.or_else(|| engine.default_language.clone()),
+        language: start_language
+            .clone()
+            .or_else(|| engine.default_language.clone()),
         initial_prompt: start
             .initial_prompt
             .or_else(|| engine.default_initial_prompt.clone()),
         ..Default::default()
     };
+    // tensa 流式语种：请求帧 language > config 默认（initial_prompt 不适用，忽略）
+    let mut tensa_stream = tensa_stream;
+    if let Some(lang) = start_language {
+        tensa_stream.opts.language = Some(lang);
+    }
     // 提前 clone：opts 下方 move 进 decoder，session_cfg 仍需 language（granularity auto 推断依赖）
     let session_language = opts.language.clone();
     let session_initial_prompt = opts.initial_prompt.clone();
@@ -169,6 +205,7 @@ async fn run_stream_session(socket: WebSocket, state: AppState) {
         model_path.clone(),
         pool_size,
         opts,
+        tensa_stream,
     ) {
         Ok(d) => d,
         Err(e) => {
