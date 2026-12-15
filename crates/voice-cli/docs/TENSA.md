@@ -83,7 +83,17 @@ tts:
 参数兼容：`sid` / `length_scale` 在 tensa 下忽略（warn）；`reference_audio`（base64 WAV）直接作为克隆源，
 `reference_text` 从"zipvoice 必填"放宽为可选（有值 → VoxCPM continuation 模式）。
 
-## 5. 已知差异
+## 5. 实测性能（release）
+
+| 项目 | Apple M5 Max（Metal 4） | RTX 3090（CUDA，SM86） |
+|---|---|---|
+| STT Cohere nano，25 s 音频（纯推理） | 0.19 s（≈134× 实时） | 0.53 s（≈47× 实时） |
+| TTS VoxCPM2-4bit，~3 s 音频（warm） | 2.0–2.2 s（RTF ≈ 0.6） | 0.76–0.99 s（RTF ≈ 0.25） |
+| 显存（STT+TTS 常驻） | 统一内存 | 约 4.4 GiB |
+
+首次请求含模型加载（Cohere 冷启动 ~8 s / VoxCPM ~8 s，视磁盘而定）；`preload: true` 可提前加载。
+
+## 6. 已知差异
 
 - STT 语言：Cohere 14 种（ar de el en es fr it ja ko nl pl pt vi zh），非 whisper 的 ~100 种；不支持的语种返回 400。
 - `segments[].text` 由词级 token 聚合，不含标点（`text` 字段含）；`words[]` 原样透出。
