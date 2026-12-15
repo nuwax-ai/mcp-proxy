@@ -26,7 +26,9 @@ use crate::models::request::{TranscriptionResponse, WordTimestamp};
 use crate::pool::Pool;
 use crate::stt::engine_pool::EngineKey;
 use crate::stt::error::SttError;
-use crate::stt::{convert_if_needed, group_words_into_segments, infer_language_from_text};
+use crate::stt::{
+    attach_spacing, convert_if_needed, group_words_into_segments, infer_language_from_text,
+};
 
 /// tensa ASR 引擎池（N 个专用线程实例，round-robin 分配）。复用 [`Pool`]。
 pub type TensaAsrPool = Pool<TensaAsrActor>;
@@ -269,15 +271,13 @@ pub fn get_or_init_engine(
 }
 
 /// Fail Fast：按 Cohere Transcribe 2 HF snapshot 布局校验必备文件。
+///
+/// `processor_config.json` 可选（引擎有内置默认回退）；`alignment_tokenizer/tokenizer.json`
+/// 在公开 nano 仓库中**不存在**，fork 侧已回退到主 `tokenizer.json`，故也不作要求。
 fn validate_model_dir(dir: &Path) -> Result<(), SttError> {
-    let missing = [
-        "config.json",
-        "processor_config.json",
-        "tokenizer.json",
-        "alignment_tokenizer/tokenizer.json",
-    ]
-    .into_iter()
-    .find(|f| !dir.join(f).is_file());
+    let missing = ["config.json", "tokenizer.json"]
+        .into_iter()
+        .find(|f| !dir.join(f).is_file());
     if let Some(required) = missing {
         return Err(model_not_found(dir, required));
     }
@@ -351,13 +351,29 @@ pub(super) fn map_result(res: TranscribeResult, script: OutputScript) -> Transcr
             text: w.text.clone(),
         })
         .collect();
+    // 空白真值取自引擎完整文本（拉丁 subword / 数字 token 之间不误加空格）
+    let tokens = attach_spacing(&res.text, &words);
     let mut segments = group_words_into_segments(
-        &words,
+        &tokens,
         crate::stt::WORD_GAP_SEGMENT_S,
         crate::stt::MAX_SEGMENT_DURATION_S,
     );
+    // 词级对齐不可用（如 snapshot 缺 alignment_tokenizer，见 fork 侧守卫）时退化为单段，
+    // 保证 segments 语义（非空文本至少一段）与其它引擎一致
+    if segments.is_empty() && !res.text.trim().is_empty() {
+        let end = res.metrics.audio_duration_s as f32;
+        segments.push(crate::models::request::Segment {
+            start: 0.0,
+            end,
+            text: convert_if_needed(&res.text, script),
+            confidence: 0.0,
+        });
+    }
     for seg in &mut segments {
         seg.text = convert_if_needed(&seg.text, script);
+    }
+    if let Some(w) = &res.alignment_warning {
+        tracing::warn!(warning = %w, "tensa ASR word alignment incomplete");
     }
     TranscriptionResponse {
         text: convert_if_needed(&res.text, script),

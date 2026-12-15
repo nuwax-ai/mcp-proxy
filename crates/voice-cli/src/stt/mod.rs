@@ -92,25 +92,72 @@ fn ends_sentence(word: &str) -> bool {
     )
 }
 
-/// 词级时间戳 → 段级 `Segment`（tensa 路径；纯函数，便于单测）。
+/// 带空白信息的词级 token（`space_before` 来自引擎完整文本中的真实间隔）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedToken {
+    pub start: f32,
+    pub end: f32,
+    pub text: String,
+    /// 原文中与前一 token 之间是否有空白；`false` = 直接拼接（拉丁 subword "M"+"ala"、数字 "1"+"5"）
+    pub space_before: bool,
+}
+
+/// 用引擎返回的完整 `text` 为每个 token 标注 `space_before`（空白真值来自原文，不靠启发式）。
 ///
-/// 切段规则（任一满足）：① 前一词以句末标点结尾；② 相邻词静音 gap > `max_gap_s`；
-/// ③ 当前段时长 > `max_dur_s`。段文本按空格拼接，CJK 字符之间不加空格。
+/// 按序在 `text` 中定位各 token（允许中间夹空白）：两 token 间原文有空白 → `true`，紧邻 →
+/// `false`。定位失败（NFKC / 大小写归一导致 token 非原文子串）→ 回退为 CJK 启发式
+/// （CJK 字符间不加空格），游标不前进。
+pub fn attach_spacing(text: &str, words: &[WordTimestamp]) -> Vec<TimedToken> {
+    let mut out = Vec::with_capacity(words.len());
+    let mut cursor = 0usize;
+    let mut prev_is_cjk = None;
+    for w in words {
+        let tok = w.text.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let first_cjk = tok.chars().next().is_some_and(is_no_space_char);
+        let space_before = match text.get(cursor..).and_then(|rest| rest.find(tok)) {
+            Some(off) => {
+                let pos = cursor + off;
+                let gap = &text[cursor..pos];
+                let gap_has_non_ws = gap.chars().any(|c| !c.is_whitespace());
+                cursor = pos + tok.len();
+                if gap_has_non_ws {
+                    // 原文与 token 对不上（归一化差异）：退回启发式
+                    prev_is_cjk == Some(false) && !first_cjk
+                } else {
+                    !gap.is_empty()
+                }
+            }
+            None => prev_is_cjk == Some(false) && !first_cjk,
+        };
+        prev_is_cjk = Some(first_cjk);
+        out.push(TimedToken {
+            start: w.start,
+            end: w.end,
+            text: tok.to_owned(),
+            space_before,
+        });
+    }
+    out
+}
+
+/// 词级 token → 段级 `Segment`（tensa 路径；纯函数，便于单测）。
+///
+/// 切段规则（任一满足）：① 前一 token 以句末标点结尾；② 相邻 token 静音 gap > `max_gap_s`；
+/// ③ 当前段时长 > `max_dur_s`。段文本按 [`TimedToken::space_before`] 拼接（原文空白真值）。
 /// `confidence` 恒 0.0（与 whisper / sherpa 路径一致）。
 pub fn group_words_into_segments(
-    words: &[WordTimestamp],
+    tokens: &[TimedToken],
     max_gap_s: f64,
     max_dur_s: f64,
 ) -> Vec<Segment> {
     let mut segments: Vec<Segment> = Vec::new();
     let mut current: Option<(f32, f32, String)> = None;
 
-    for (idx, w) in words.iter().enumerate() {
-        let text = w.text.trim();
-        if text.is_empty() {
-            continue;
-        }
-        let prev = idx.checked_sub(1).and_then(|i| words.get(i));
+    for (idx, w) in tokens.iter().enumerate() {
+        let prev = idx.checked_sub(1).and_then(|i| tokens.get(i));
         let break_before = match (&current, prev) {
             (None, _) => true,
             (Some((start, end, _)), Some(p)) => {
@@ -130,14 +177,12 @@ pub fn group_words_into_segments(
                     confidence: 0.0,
                 });
             }
-            current = Some((w.start, w.end, text.to_owned()));
+            current = Some((w.start, w.end, w.text.clone()));
         } else if let Some((_, end, buf)) = current.as_mut() {
-            let no_space = buf.chars().last().is_some_and(is_no_space_char)
-                && text.chars().next().is_some_and(is_no_space_char);
-            if !no_space {
+            if w.space_before {
                 buf.push(' ');
             }
-            buf.push_str(text);
+            buf.push_str(&w.text);
             *end = w.end;
         }
     }
@@ -237,6 +282,58 @@ mod tensa_mapping_tests {
         }
     }
 
+    /// 英文单词间默认有空格
+    fn spaced(words: &[WordTimestamp]) -> Vec<TimedToken> {
+        words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| TimedToken {
+                start: w.start,
+                end: w.end,
+                text: w.text.clone(),
+                space_before: i > 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn attach_spacing_follows_source_text() {
+        let text = "29岁的Mala去了";
+        let words = [
+            word(0.0, 0.2, "29"),
+            word(0.2, 0.4, "岁"),
+            word(0.4, 0.6, "的"),
+            word(0.6, 0.8, "M"),
+            word(0.8, 1.0, "ala"),
+            word(1.0, 1.2, "去"),
+            word(1.2, 1.4, "了"),
+        ];
+        let toks = attach_spacing(text, &words);
+        assert_eq!(
+            toks.iter().map(|t| t.space_before).collect::<Vec<_>>(),
+            vec![false, false, false, false, false, false, false]
+        );
+        // 英文单词之间原文有空格 → space_before
+        let toks = attach_spacing(
+            "hello big world",
+            &[
+                word(0.0, 0.1, "hello"),
+                word(0.1, 0.2, "big"),
+                word(0.2, 0.3, "world"),
+            ],
+        );
+        assert!(toks[1].space_before);
+        assert!(toks[2].space_before);
+        // token 不是原文子串（归一化差异）→ 英文启发式：加空格
+        let toks = attach_spacing(
+            "HELLO WORLD",
+            &[word(0.0, 0.1, "hello"), word(0.1, 0.2, "world")],
+        );
+        assert!(toks[1].space_before);
+        let segs = group_words_into_segments(&toks, 0.8, 30.0);
+        assert_eq!(segs[0].text, "hello world");
+    }
+
     #[test]
     fn groups_english_words_into_sentence_segments() {
         let words = [
@@ -246,7 +343,7 @@ mod tensa_mapping_tests {
             word(0.9, 1.2, "is"),
             word(1.2, 1.5, "fine"),
         ];
-        let segs = group_words_into_segments(&words, 0.8, 30.0);
+        let segs = group_words_into_segments(&spaced(&words), 0.8, 30.0);
         assert_eq!(segs.len(), 2);
         assert_eq!(segs[0].text, "Hello world.");
         assert_eq!((segs[0].start, segs[0].end), (0.0, 0.6));
@@ -257,7 +354,7 @@ mod tensa_mapping_tests {
     #[test]
     fn breaks_on_silence_gap() {
         let words = [word(0.0, 0.5, "a"), word(3.0, 3.5, "b")];
-        let segs = group_words_into_segments(&words, 0.8, 30.0);
+        let segs = group_words_into_segments(&spaced(&words), 0.8, 30.0);
         assert_eq!(segs.len(), 2);
     }
 
@@ -270,7 +367,8 @@ mod tensa_mapping_tests {
             word(0.6, 0.8, "世"),
             word(0.8, 1.0, "界"),
         ];
-        let segs = group_words_into_segments(&words, 0.8, 30.0);
+        let toks = attach_spacing("你好，世界", &words);
+        let segs = group_words_into_segments(&toks, 0.8, 30.0);
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].text, "你好，世界");
     }
@@ -280,7 +378,7 @@ mod tensa_mapping_tests {
         let words: Vec<WordTimestamp> = (0..10)
             .map(|i| word(i as f32, i as f32 + 0.5, "w"))
             .collect();
-        let segs = group_words_into_segments(&words, 100.0, 3.0);
+        let segs = group_words_into_segments(&spaced(&words), 100.0, 3.0);
         assert!(
             segs.len() >= 3,
             "expected forced splits, got {}",
