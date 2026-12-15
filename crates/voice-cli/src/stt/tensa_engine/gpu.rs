@@ -506,17 +506,11 @@ impl crate::stt::Decoder for TensaDecoder {
     ) -> Result<Vec<crate::stt::local_agreement::SttSegment>, SttError> {
         let key = crate::stt::EngineKey::new(self.load_params.model_dir.display().to_string());
         let pool = get_or_init_engine(key, &self.load_params)?;
+        // 阻塞 lock（而非 whisper 的 try_lock）：LA2 的 A/B 双解码并行发起，pool_size=1 时
+        // try_lock 会让第二个直接 EngineBusy；Cohere 全量解码很短（25 s 音频 ~0.2 s），
+        // 串行等待的代价有上界，且超时会话的孤儿任务也会很快释放锁。
         let inst = pool.pick();
-        // try_lock：解码不可中断，超时会话的孤儿任务会持锁跑完；快速失败让客户端重试（同 whisper）
-        let actor = match inst.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return Err(SttError::EngineBusy(
-                    "解码引擎忙（其它会话占用），请稍后重试".to_string(),
-                ));
-            }
-        };
+        let actor = inst.lock().unwrap_or_else(|p| p.into_inner());
         let engine_opts = to_transcribe_options(&self.opts)?;
         let res = actor.transcribe_blocking(samples, engine_opts)?;
         let words = to_word_timestamps(&res);

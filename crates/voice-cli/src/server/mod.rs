@@ -94,6 +94,11 @@ pub async fn handle_server_run(config: &Config) -> crate::Result<()> {
     crate::utils::init_logging(config)?;
     info!("Logging initialized successfully");
 
+    // 配置加载早于日志初始化：输出缓冲的 tensa 回退 / 就绪提示
+    for note in crate::tensa::drain_startup_notes() {
+        warn!("{note}");
+    }
+
     // tensa GPU 后端（仅 `cfg(tensa_available)` 构建编译本段）：启动期打开共享设备上下文，
     // 尽早暴露 GPU 不可用问题（驱动 / 工具链）。失败只 warn 不阻塞——后续按 config 选定的
     // backend 在请求时再报错或自动回退 sherpa。

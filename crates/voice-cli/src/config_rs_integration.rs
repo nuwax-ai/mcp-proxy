@@ -118,7 +118,7 @@ impl ConfigRsLoader {
                 "whisper.streaming.engine",
                 "VOICE_CLI_WHISPER__STREAMING__ENGINE",
             );
-            Self::tensa_auto_fallback(&mut config, stt_explicit, tts_explicit, stream_explicit);
+            Self::tensa_auto_fallback(&mut config, stt_explicit, tts_explicit, stream_explicit)?;
         }
 
         // 6. Apply CLI overrides (highest priority)
@@ -162,57 +162,67 @@ impl ConfigRsLoader {
             .is_some()
     }
 
-    /// 平台默认选中 tensa 但模型目录未就绪时回退到 CPU 引擎（warn 一条可操作的提示）。
+    /// tensa 后端就绪性处理（仅 GPU 构建编译）：选中 tensa 而模型目录未就绪 → 回退
+    /// whisper / kokoro，并缓冲一条醒目提示（logging 就绪后由 server 启动输出；配置加载早于
+    /// 日志初始化，直接 warn 会丢）。
+    ///
+    /// **不区分显式 / 平台默认**：`server init` 模板由 `Config::default()` 序列化而来，在 GPU 构建下
+    /// 会显式写入 `backend: tensa`，若"显式即 fail-fast"会让用户生成模板后启动即报错。显式配置了
+    /// tensa 却被回退的情形在提示里单独标明。
     #[cfg(tensa_available)]
     fn tensa_auto_fallback(
         config: &mut Config,
         stt_explicit: bool,
         tts_explicit: bool,
         stream_explicit: bool,
-    ) {
+    ) -> Result<(), VoiceCliError> {
         use crate::models::config::{StreamingEngine, SttBackend, TtsBackend};
-        // 同一份 Cohere 模型目录服务批量与流式：未就绪时两条路径一起回退（各自受显式配置约束）
-        let stt_model_ready = config
+        let stt_dir = config
             .whisper
             .engine
             .tensa
-            .resolve_model_dir(&config.whisper.models_dir)
-            .join("config.json")
-            .is_file();
-        if config.whisper.streaming.engine == StreamingEngine::Tensa
-            && !stt_model_ready
-            && !stream_explicit
-        {
-            tracing::warn!(
-                "whisper.streaming.engine 平台默认为 tensa 但模型未就绪且未显式配置：流式已自动回退 whisper"
-            );
-            config.whisper.streaming.engine = StreamingEngine::Whisper;
-        }
-        if config.whisper.engine.backend == SttBackend::Tensa && !stt_explicit {
-            let dir = config
-                .whisper
-                .engine
-                .tensa
-                .resolve_model_dir(&config.whisper.models_dir);
-            if !dir.join("config.json").is_file() {
-                tracing::warn!(
-                    model_dir = %dir.display(),
-                    "tensa STT 模型未就绪且 backend 未显式配置：已自动回退 whisper。\
-                     下载 CohereLabs/cohere-transcribe-2.0-nano 的 HF snapshot 到该目录后重启即可启用\
-                    （国内可设 HF_ENDPOINT=https://hf-mirror.com）"
-                );
+            .resolve_model_dir(&config.whisper.models_dir);
+        let stt_ready = stt_dir.join("config.json").is_file();
+        let stt_hint = format!(
+            "下载 CohereLabs/cohere-transcribe-2.0-nano：`voice-cli model download tensa-cohere`\
+             （国内 HF_ENDPOINT=https://hf-mirror.com + HTTPS_PROXY），或调整 whisper.engine.tensa.model_dir={}",
+            stt_dir.display()
+        );
+        let stt_selected = config.whisper.engine.backend == SttBackend::Tensa
+            || config.whisper.streaming.engine == StreamingEngine::Tensa;
+        if stt_selected && !stt_ready {
+            let explicit = stt_explicit || stream_explicit;
+            let mut fell = Vec::new();
+            if config.whisper.engine.backend == SttBackend::Tensa {
                 config.whisper.engine.backend = SttBackend::Whisper;
+                fell.push("whisper.engine.backend → whisper");
+            }
+            if config.whisper.streaming.engine == StreamingEngine::Tensa {
+                config.whisper.streaming.engine = StreamingEngine::Whisper;
+                fell.push("whisper.streaming.engine → whisper");
+            }
+            if !fell.is_empty() {
+                crate::tensa::push_startup_note(format!(
+                    "tensa STT 模型未就绪{}，已自动回退：{}。启用 tensa：{}",
+                    if explicit {
+                        "（配置显式写了 tensa）"
+                    } else {
+                        "且 backend 未显式配置"
+                    },
+                    fell.join("，"),
+                    stt_hint
+                ));
             }
         }
-        // TTS 同理：平台默认选中 tensa 引擎但模型未就绪 → 回退 Kokoro
-        if config.tts.enabled && config.tts.engine.backend.is_tensa() && !tts_explicit {
+        // TTS：平台默认选中 tensa 引擎但模型未就绪 → 回退 Kokoro
+        if config.tts.enabled && config.tts.engine.backend.is_tensa() {
             let backend = config.tts.engine.backend;
             let dir = config
                 .tts
                 .engine
                 .tensa
                 .resolve_model_dir(backend, &config.tts.engine.models_dir);
-            let ready = dir.is_some_and(|d| {
+            let ready = dir.as_deref().is_some_and(|d| {
                 let probe = match backend {
                     TtsBackend::VoxCpm => "config.json",
                     TtsBackend::IndexTts => "gpt_int8.safetensors",
@@ -221,15 +231,28 @@ impl ConfigRsLoader {
                 d.join(probe).is_file()
             });
             if !ready {
-                tracing::warn!(
-                    backend = ?backend,
-                    "tts.engine.backend 平台默认为 tensa 引擎但模型未就绪且未显式配置：已自动回退 kokoro。\
-                     下载对应 HF snapshot（tensa pull voxcpm / tensa pull indextts）后重启即可启用\
-                    （国内可设 HF_ENDPOINT=https://hf-mirror.com）"
+                let hint = format!(
+                    "下载对应 HF snapshot：`voice-cli model download {}`，或调整 tts.engine.tensa.*.model_dir={}",
+                    crate::tts::tensa_engine::backend_as_str(backend)
+                        .replace("voxcpm", "tensa-voxcpm")
+                        .replace("indextts", "tensa-indextts"),
+                    dir.as_deref()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_default()
                 );
                 config.tts.engine.backend = TtsBackend::Kokoro;
+                crate::tensa::push_startup_note(format!(
+                    "tts.engine.backend 为 tensa 引擎 {} 但模型未就绪{}，已自动回退 kokoro。启用 tensa：{hint}",
+                    crate::tts::tensa_engine::backend_as_str(backend),
+                    if tts_explicit {
+                        "（配置显式写了）"
+                    } else {
+                        "且未显式配置"
+                    }
+                ));
             }
         }
+        Ok(())
     }
 
     /// Apply CLI argument overrides to configuration

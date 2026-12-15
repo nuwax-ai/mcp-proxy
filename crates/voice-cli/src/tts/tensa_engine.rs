@@ -56,7 +56,7 @@ impl TensaTtsLoadParams {
         // Fail Fast：目录 + 必备文件（与 STT tensa 同策略：config 校验不查模型，这里查）
         let required = match backend {
             TtsBackend::VoxCpm => "config.json",
-            TtsBackend::IndexTts => "config.yaml",
+            TtsBackend::IndexTts => "gpt_int8.safetensors",
             TtsBackend::Kokoro | TtsBackend::ZipVoice => unreachable!("is_tensa 已保证"),
         };
         if !model_dir.join(required).is_file() {
