@@ -16,7 +16,7 @@ use crate::services::{
     AudioFileManager, AudioFormatDetector, LockFreeApalisManager, MetadataExtractor, ModelService,
     TranscriptionTask, TtsApalisManager,
 };
-use crate::tts::{AudioFormat, TtsModelService, TtsOptions, resolve_reference};
+use crate::tts::{AudioFormat, TtsModelService, TtsOptions};
 use apalis_sqlite::SqliteStorage;
 use axum::extract::{Json, Multipart, Path as AxumPath, State};
 use axum::response::IntoResponse;

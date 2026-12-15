@@ -217,22 +217,28 @@ pub async fn handle_server_run(config: &Config) -> crate::Result<()> {
     );
     info!("Starting axum server...");
 
-    // 预热 TTS 默认引擎（listen 前 await，确保首个请求命中缓存；代价：启动多 ~10-20s）。
-    // warmup=true 且 enabled 才预热；失败仅 warn（不阻塞服务，首次请求将报错）。
+    // 预热 TTS 默认引擎（listen 前 await，确保首个请求命中缓存；代价：启动多 ~10-20s，
+    // tensa 模型更大更久）。warmup=true 且 enabled 才预热；失败仅 warn（不阻塞服务，首次请求将报错）。
+    // 后端无关：sherpa（Kokoro / ZipVoice）与 tensa（VoxCpm / IndexTTS，GPU 构建默认）都走 acquire_engine。
     if config.tts.enabled && config.tts.engine.warmup {
         let engine_cfg = app_state.config.tts.engine.clone();
         let model_svc = app_state.tts_model_service.clone();
         let model_id = engine_cfg.default_model.clone();
         let model_id_log = model_id.clone(); // model_id 将 move 进 spawn_blocking，留一份给日志
-        info!(model = %model_id_log, "🚀 预热 TTS 引擎（listen 前，~10-20s，完成后接请求）...");
+        info!(
+            model = %model_id_log,
+            backend = ?engine_cfg.backend,
+            "🚀 预热 TTS 引擎（listen 前，完成后接请求）..."
+        );
         let started = std::time::Instant::now();
         match tokio::task::spawn_blocking(move || {
-            crate::tts::acquire_instance(
+            crate::tts::acquire_engine(
                 &model_svc,
                 &model_id,
                 &engine_cfg,
                 engine_cfg.default_length_scale,
             )
+            .map(|_| ())
         })
         .await
         {

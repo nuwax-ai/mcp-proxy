@@ -137,14 +137,142 @@ pub struct TtsConfig {
     pub tasks_db_path: String,
 }
 
-/// TTS 引擎类型（默认 Kokoro）。
+/// TTS 引擎类型。
+///
+/// **默认值随平台切换**（`cfg(tensa_available)`）：GPU 构建默认 `VoxCpm`（tensa，48 kHz），
+/// CPU 构建默认 `Kokoro`。请求 `model` 字段可按请求覆盖。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TtsBackend {
-    #[default]
+    #[cfg_attr(not(tensa_available), default)]
     Kokoro,
     /// 零样本克隆引擎（sherpa-onnx ZipVoice；中英双语；每次合成需 reference 音频+文本决定音色）。
     ZipVoice,
+    /// tensa GPU 引擎：VoxCPM2（48 kHz，零样本克隆只需参考音频；`instruct` 风格控制；50+ 语种）。
+    /// GPU 构建默认。需 `cfg(tensa_available)`，否则 `Config::validate()` 报错。
+    #[cfg_attr(tensa_available, default)]
+    VoxCpm,
+    /// tensa GPU 引擎：IndexTTS-2.5（22.05 kHz / 可选 48k；8 类情感控制；中英日西阿）。
+    IndexTts,
+}
+
+impl TtsBackend {
+    /// 是否为 tensa GPU 引擎（VoxCpm / IndexTts）
+    #[must_use]
+    pub const fn is_tensa(self) -> bool {
+        matches!(self, TtsBackend::VoxCpm | TtsBackend::IndexTts)
+    }
+}
+
+/// tensa VoxCPM2 引擎配置（仅 [`TtsBackend::VoxCpm`] 生效）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TensaVoxCpmConfig {
+    /// 模型目录（HF snapshot 原样：config.json / tokenizer.json / model.safetensors(.index.json)）。
+    /// `None` = `{tts.engine.models_dir}/tensa/{DEFAULT_TENSA_VOXCPM_DIR}`
+    #[serde(default)]
+    pub model_dir: Option<String>,
+    /// CFM Euler 去噪步数（默认 10；蒸馏模型 1–4）
+    #[serde(default = "default_tensa_voxcpm_timesteps")]
+    pub inference_timesteps: u32,
+    /// Classifier-Free Guidance scale（默认 2.0；蒸馏模型 1.0）
+    #[serde(default = "default_tensa_voxcpm_cfg")]
+    pub cfg_value: f32,
+}
+
+impl Default for TensaVoxCpmConfig {
+    fn default() -> Self {
+        Self {
+            model_dir: None,
+            inference_timesteps: default_tensa_voxcpm_timesteps(),
+            cfg_value: default_tensa_voxcpm_cfg(),
+        }
+    }
+}
+
+/// tensa IndexTTS-2.5 引擎配置（仅 [`TtsBackend::IndexTts`] 生效）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TensaIndexTtsConfig {
+    /// 模型目录（HF snapshot 原样）。`None` = `{tts.engine.models_dir}/tensa/{DEFAULT_TENSA_INDEXTTS_DIR}`
+    #[serde(default)]
+    pub model_dir: Option<String>,
+    /// 输出采样率：`22050`（原生 BigVGAN）/ `48000`（带宽扩展 hi-fi，更慢）
+    #[serde(default = "default_tensa_indextts_sample_rate")]
+    pub sample_rate: u32,
+}
+
+impl Default for TensaIndexTtsConfig {
+    fn default() -> Self {
+        Self {
+            model_dir: None,
+            sample_rate: default_tensa_indextts_sample_rate(),
+        }
+    }
+}
+
+/// tensa TTS 配置（仅 [`TtsBackend::is_tensa`] 后端生效）。见 spec/TENSA_BACKEND_PLAN.md §3.3。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TensaTtsConfig {
+    /// VoxCPM2 配置（仅 `backend: voxcpm`）
+    #[serde(default)]
+    pub voxcpm: TensaVoxCpmConfig,
+    /// IndexTTS-2.5 配置（仅 `backend: indextts`）
+    #[serde(default)]
+    pub indextts: TensaIndexTtsConfig,
+    /// 引擎池大小：1 = 单实例串行；>1 = N 实例 N× 显存（VoxCPM ~3.5 GiB / IndexTTS ~3.6 GiB）
+    #[serde(default = "default_tts_pool_size")]
+    pub pool_size: usize,
+    /// 启动即加载（false = 首请求懒加载；`tts.engine.warmup=true` 时也会预热默认引擎）
+    #[serde(default)]
+    pub preload: bool,
+}
+
+impl Default for TensaTtsConfig {
+    fn default() -> Self {
+        Self {
+            voxcpm: TensaVoxCpmConfig::default(),
+            indextts: TensaIndexTtsConfig::default(),
+            pool_size: default_tts_pool_size(),
+            preload: false,
+        }
+    }
+}
+
+/// tensa VoxCPM2 默认模型目录名（位于 `{tts.engine.models_dir}/tensa/` 下）。
+pub const DEFAULT_TENSA_VOXCPM_DIR: &str = "VoxCPM2-8bit";
+/// tensa IndexTTS-2.5 默认模型目录名（位于 `{tts.engine.models_dir}/tensa/` 下）。
+pub const DEFAULT_TENSA_INDEXTTS_DIR: &str = "IndexTTS-2.5-mlx";
+
+fn default_tensa_voxcpm_timesteps() -> u32 {
+    10
+}
+fn default_tensa_voxcpm_cfg() -> f32 {
+    2.0
+}
+fn default_tensa_indextts_sample_rate() -> u32 {
+    22050
+}
+
+impl TensaTtsConfig {
+    /// 解析 tensa TTS 模型目录：显式 `model_dir` 优先，否则 `{models_dir}/tensa/<默认目录名>`。
+    /// 非 tensa 后端返回 `None`。
+    #[must_use]
+    pub fn resolve_model_dir(
+        &self,
+        backend: TtsBackend,
+        models_dir: &str,
+    ) -> Option<std::path::PathBuf> {
+        let (explicit, default_dir) = match backend {
+            TtsBackend::VoxCpm => (&self.voxcpm.model_dir, DEFAULT_TENSA_VOXCPM_DIR),
+            TtsBackend::IndexTts => (&self.indextts.model_dir, DEFAULT_TENSA_INDEXTTS_DIR),
+            TtsBackend::Kokoro | TtsBackend::ZipVoice => return None,
+        };
+        Some(match explicit {
+            Some(d) if !d.trim().is_empty() => std::path::PathBuf::from(d.trim()),
+            _ => std::path::Path::new(models_dir)
+                .join("tensa")
+                .join(default_dir),
+        })
+    }
 }
 
 /// ZipVoice 预置音色 profile（启动期加载 `reference_wav` 缓存；请求 `voice:"{name}"` 引用）。
@@ -253,6 +381,9 @@ pub struct TtsEngineConfig {
     /// ZipVoice 引擎配置（仅 [`TtsBackend::ZipVoice`] 生效）
     #[serde(default)]
     pub zipvoice: ZipVoiceConfig,
+    /// tensa 引擎配置（仅 [`TtsBackend::VoxCpm`] / [`TtsBackend::IndexTts`] 生效）
+    #[serde(default)]
+    pub tensa: TensaTtsConfig,
 }
 
 /// TTS 流式配置（P5 WS 流式合成用；P3/P4 仅占位）。
@@ -822,6 +953,7 @@ impl Default for TtsEngineConfig {
             warmup: default_tts_warmup(),
             debug: false,
             zipvoice: ZipVoiceConfig::default(),
+            tensa: TensaTtsConfig::default(),
         }
     }
 }
@@ -1244,6 +1376,49 @@ impl Config {
                     "tts.engine.zipvoice.num_steps 必须 > 0，收到 {}",
                     zv.num_steps
                 )));
+            }
+        }
+
+        // Validate tensa TTS（Fail Fast：backend 为 tensa 引擎必须 running 在启用 tensa 的构建上。
+        // 模型目录存在性不在此校验——加载期自动回退 / 请求期引擎池报错，同 STT tensa）
+        if self.tts.enabled && self.tts.engine.backend.is_tensa() {
+            if !crate::tensa::is_available() {
+                return Err(crate::VoiceCliError::Config(
+                    "tts.engine.backend 为 tensa 引擎（voxcpm/indextts），但当前构建未启用 tensa GPU 后端：\
+                     macOS 请用 `--features tensa`，Linux/NVIDIA 请用 `--features tensa-cuda` 重新编译，\
+                     或将 backend 改为 kokoro/zipvoice（见 spec/TENSA_BACKEND_PLAN.md）"
+                        .to_string(),
+                ));
+            }
+            let t = &self.tts.engine.tensa;
+            if t.pool_size == 0 {
+                return Err(crate::VoiceCliError::Config(
+                    "tts.engine.tensa.pool_size must be >= 1".to_string(),
+                ));
+            }
+            match self.tts.engine.backend {
+                TtsBackend::VoxCpm => {
+                    if t.voxcpm.inference_timesteps == 0 {
+                        return Err(crate::VoiceCliError::Config(
+                            "tts.engine.tensa.voxcpm.inference_timesteps 必须 >= 1".to_string(),
+                        ));
+                    }
+                    if !t.voxcpm.cfg_value.is_finite() || t.voxcpm.cfg_value <= 0.0 {
+                        return Err(crate::VoiceCliError::Config(format!(
+                            "tts.engine.tensa.voxcpm.cfg_value 必须 > 0，收到 {}",
+                            t.voxcpm.cfg_value
+                        )));
+                    }
+                }
+                TtsBackend::IndexTts => {
+                    if !matches!(t.indextts.sample_rate, 22050 | 48000) {
+                        return Err(crate::VoiceCliError::Config(format!(
+                            "tts.engine.tensa.indextts.sample_rate 只支持 22050 / 48000，收到 {}",
+                            t.indextts.sample_rate
+                        )));
+                    }
+                }
+                TtsBackend::Kokoro | TtsBackend::ZipVoice => {}
             }
         }
 

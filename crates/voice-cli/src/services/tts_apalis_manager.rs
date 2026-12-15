@@ -24,7 +24,6 @@ use sqlx::sqlite::SqlitePoolOptions;
 use tracing::{debug, info, warn};
 
 use crate::VoiceCliError;
-use crate::models::config::TtsBackend;
 use crate::models::tts::TtsProcessingStage;
 use crate::models::{
     TaskManagementConfig, TaskStatsResponse, TtsConfig, TtsTask, TtsTaskError, TtsTaskStatus,
@@ -472,23 +471,30 @@ pub async fn tts_pipeline_worker(
     };
     let _ = ctx.save_task_status(&task.task_id, &processing).await;
 
-    // 合成（spawn_blocking：sherpa-onnx 同步 C 调用）
+    // 合成（spawn_blocking：sherpa-onnx / tensa 都是同步阻塞调用）
     let started = std::time::Instant::now();
-    let model_id = task.model.clone();
+    // task.model 为后端名（voxcpm/indextts/...）时覆盖后端；否则视为 sherpa 模型 id
+    let (engine_cfg, model_id) =
+        crate::tts::resolve_request_backend(&ctx.tts_config.engine, Some(task.model.as_str()));
     let synth_result = {
-        let ctx_cfg = ctx.tts_config.engine.clone();
         let model_svc = ctx.tts_model_service.clone();
         let text = task.text.clone();
         let sid = task.sid;
         let speed = task.speed;
         let length_scale = task.length_scale;
         let format_str = task.format.clone();
-        let model_id_for_closure = model_id.clone();
-        let backend = ctx_cfg.backend;
-        let num_steps = ctx_cfg.zipvoice.num_steps;
+        let model_id = model_id.clone();
+        let num_steps = engine_cfg.zipvoice.num_steps;
         let voice = task.voice.clone();
         let reference_audio = task.reference_audio.clone();
         let reference_text = task.reference_text.clone();
+        let tensa_params = crate::tts::TtsSynthParams::from_request(
+            voice.clone(),
+            task.instruct.clone(),
+            task.emotion.clone(),
+            task.cfg_value,
+            task.inference_timesteps,
+        );
         tokio::task::spawn_blocking(
             move || -> Result<(Vec<u8>, AudioFormat, i32, usize), String> {
                 let fmt = AudioFormat::parse(&format_str);
@@ -496,22 +502,21 @@ pub async fn tts_pipeline_worker(
                     sid,
                     speed,
                     num_steps,
-                    reference: match backend {
-                        TtsBackend::Kokoro => None,
-                        // resolve_reference：reference_audio 优先 → voice 预置 → 回退首个预置 → Err
-                        TtsBackend::ZipVoice => crate::tts::resolve_reference(
-                            voice.as_deref(),
-                            reference_audio.as_deref(),
-                            reference_text.as_deref(),
-                        )
-                        .map_err(|e| e.to_string())?,
-                    },
+                    // 按后端解析克隆参考：Kokoro 无；ZipVoice 必填；tensa 可选（voice 透传）
+                    reference: crate::tts::resolve_reference_for_backend(
+                        engine_cfg.backend,
+                        voice.as_deref(),
+                        reference_audio.as_deref(),
+                        reference_text.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())?,
+                    tensa: tensa_params,
                     ..Default::default()
                 };
                 let (bytes, sr, n_samples) = crate::tts::synth_to_bytes(
                     &model_svc,
-                    &model_id_for_closure,
-                    &ctx_cfg,
+                    &model_id,
+                    &engine_cfg,
                     &text,
                     &opts,
                     length_scale,
@@ -621,6 +626,10 @@ mod tests {
             voice: None,
             reference_audio: None,
             reference_text: None,
+            instruct: None,
+            emotion: None,
+            cfg_value: None,
+            inference_timesteps: None,
             created_at: Utc::now(),
         }
     }

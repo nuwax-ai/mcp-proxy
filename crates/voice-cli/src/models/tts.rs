@@ -36,6 +36,20 @@ pub struct TtsSyncRequest {
     /// 输出格式：`wav`（默认，含 RIFF 头）/ `pcm_s16le`（裸 PCM）
     #[serde(default)]
     pub format: Option<String>,
+    /// tensa VoxCPM：自然语言风格 / 音色设计指令（如 "温柔的女声，语速稍慢"）。
+    /// 仅 `model=voxcpm` 生效；其它引擎忽略
+    #[serde(default)]
+    pub instruct: Option<String>,
+    /// tensa IndexTTS：情感标签（`happy` / `angry` / `sad` / `afraid` / `disgusted` /
+    /// `melancholic` / `surprised` / `calm`）。仅 `model=indextts` 生效
+    #[serde(default)]
+    pub emotion: Option<String>,
+    /// tensa VoxCPM：Classifier-Free Guidance scale 覆盖（>0；默认用 config）
+    #[serde(default)]
+    pub cfg_value: Option<f32>,
+    /// tensa VoxCPM：CFM 去噪步数覆盖（>=1；默认用 config）
+    #[serde(default)]
+    pub inference_timesteps: Option<u32>,
 }
 
 /// TTS 任务响应（P4 异步任务用；P3 同步接口不返回此结构）。
@@ -78,6 +92,18 @@ pub struct TtsAsyncRequest {
     /// 输出格式：`wav` / `pcm_s16le`
     #[serde(default)]
     pub format: Option<String>,
+    /// tensa VoxCPM：自然语言风格 / 音色设计指令（见 [`TtsSyncRequest::instruct`]）
+    #[serde(default)]
+    pub instruct: Option<String>,
+    /// tensa IndexTTS：情感标签（见 [`TtsSyncRequest::emotion`]）
+    #[serde(default)]
+    pub emotion: Option<String>,
+    /// tensa VoxCPM：CFG scale 覆盖
+    #[serde(default)]
+    pub cfg_value: Option<f32>,
+    /// tensa VoxCPM：去噪步数覆盖
+    #[serde(default)]
+    pub inference_timesteps: Option<u32>,
 }
 
 /// TTS 异步任务（apalis `Job`，序列化存 SQLite `tts_tasks`）。
@@ -102,6 +128,18 @@ pub struct TtsTask {
     pub reference_audio: Option<String>,
     /// ZipVoice 动态克隆：reference_audio 的精确转写文本
     pub reference_text: Option<String>,
+    /// tensa VoxCPM：自然语言风格指令（serde default：旧行可反序列化）
+    #[serde(default)]
+    pub instruct: Option<String>,
+    /// tensa IndexTTS：情感标签
+    #[serde(default)]
+    pub emotion: Option<String>,
+    /// tensa VoxCPM：CFG scale 覆盖
+    #[serde(default)]
+    pub cfg_value: Option<f32>,
+    /// tensa VoxCPM：去噪步数覆盖
+    #[serde(default)]
+    pub inference_timesteps: Option<u32>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -131,6 +169,10 @@ mod tests {
             voice: None,
             reference_audio: None,
             reference_text: None,
+            instruct: None,
+            emotion: None,
+            cfg_value: None,
+            inference_timesteps: None,
             created_at: DateTime::parse_from_rfc3339("2026-07-05T00:00:00Z")
                 .unwrap()
                 .with_timezone(&Utc),
@@ -164,6 +206,18 @@ mod tests {
         let zh = task_with_text("你好").estimate_duration_secs();
         let en = task_with_text("ab").estimate_duration_secs();
         assert_eq!(zh, en, "等字符数应等时长");
+    }
+
+    #[test]
+    fn task_deserializes_rows_written_before_tensa_fields() {
+        // 旧版 SQLite 行没有 instruct/emotion/cfg_value/inference_timesteps 四个字段
+        let legacy = r#"{"task_id":"t1","text":"hi","sid":0,"speed":1.0,"length_scale":1.0,
+            "language":null,"format":"wav","model":"kokoro-multi-lang-v1_1","voice":null,
+            "reference_audio":null,"reference_text":null,
+            "created_at":"2026-07-05T00:00:00Z"}"#;
+        let t: TtsTask = serde_json::from_str(legacy).expect("legacy row must deserialize");
+        assert!(t.instruct.is_none() && t.emotion.is_none());
+        assert!(t.cfg_value.is_none() && t.inference_timesteps.is_none());
     }
 }
 

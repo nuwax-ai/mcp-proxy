@@ -21,7 +21,6 @@ use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tracing::{info, warn};
 
-use crate::models::config::TtsBackend;
 use crate::server::handlers::AppState;
 use crate::tts::{TtsOptions, TtsStreamConfig, TtsStreamEvent, synthesize_streaming};
 
@@ -37,6 +36,11 @@ struct TtsStreamStartFrame {
     voice: Option<String>,
     reference_audio: Option<String>,
     reference_text: Option<String>,
+    /// tensa 专属（可选）：VoxCPM instruct / IndexTTS emotion / VoxCPM cfg_value / inference_timesteps
+    instruct: Option<String>,
+    emotion: Option<String>,
+    cfg_value: Option<f32>,
+    inference_timesteps: Option<u32>,
 }
 
 /// GET /api/v1/stream/tts（WebSocket 升级）
@@ -45,7 +49,7 @@ struct TtsStreamStartFrame {
     path = "/api/v1/stream/tts",
     tag = "流式 TTS",
     summary = "TTS 流式 WebSocket（增量 PCM s16le）",
-    description = "WebSocket 升级接口。客户端发 JSON {type:\"start\",text,sid?,speed?,length_scale?,language?,model?,format?}；服务端推 ready → 二进制 PCM s16le 增量帧 → done。流式只发裸 PCM（无 WAV 头，ready 给采样率）。swagger 无法测 WebSocket，请用 wscat / python websockets 客户端（见 docs/API.md §8）。",
+    description = "WebSocket 升级接口。客户端发 JSON {type:\"start\",text,sid?,speed?,length_scale?,language?,model?,format?,voice?,reference_audio?,reference_text?,instruct?,emotion?,cfg_value?,inference_timesteps?}；服务端推 ready → 二进制 PCM s16le 增量帧 → done。流式只发裸 PCM（无 WAV 头，ready 给采样率）。model=voxcpm|indextts|kokoro|zipvoice 按会话选后端。swagger 无法测 WebSocket，请用 wscat / python websockets 客户端（见 docs/API.md §8）。",
     responses(
         (status = 101, description = "Switching Protocols（WebSocket 升级成功）"),
         (status = 426, description = "Upgrade Required（客户端不支持 WebSocket）"),
@@ -110,8 +114,10 @@ async fn run_tts_stream_session(socket: WebSocket, state: AppState) {
     };
 
     let engine = &state.config.tts.engine;
-    let model_id = start.model.unwrap_or_else(|| engine.default_model.clone());
-    if let Err(e) = state.tts_model_service.ensure_model(&model_id, engine) {
+    // `model` 为后端名时覆盖后端；否则视为 sherpa 模型 id（原有语义）
+    let (engine_cfg, model_id) =
+        crate::tts::resolve_request_backend(engine, start.model.as_deref());
+    if let Err(e) = state.tts_model_service.ensure_model(&model_id, &engine_cfg) {
         let _ = send_event(
             &mut sink,
             TtsStreamEvent::Error {
@@ -125,11 +131,17 @@ async fn run_tts_stream_session(socket: WebSocket, state: AppState) {
     let sid = start.sid.unwrap_or(engine.default_sid);
     let speed = start.speed.unwrap_or(engine.default_speed);
     let length_scale = start.length_scale.unwrap_or(engine.default_length_scale);
-    let backend = engine.backend;
-    let num_steps = engine.zipvoice.num_steps;
+    let num_steps = engine_cfg.zipvoice.num_steps;
     let voice = start.voice.clone();
     let reference_audio = start.reference_audio.clone();
     let reference_text = start.reference_text.clone();
+    let tensa_params = crate::tts::TtsSynthParams::from_request(
+        voice.clone(),
+        start.instruct.clone(),
+        start.emotion.clone(),
+        start.cfg_value,
+        start.inference_timesteps,
+    );
     let stream_cfg = TtsStreamConfig {
         text,
         sid,
@@ -139,23 +151,22 @@ async fn run_tts_stream_session(socket: WebSocket, state: AppState) {
     };
 
     // 2. mpsc 通道 + 取消标志。三个并发任务：
-    //    - synth（spawn_blocking）：acquire_instance + 合成 + 推事件
+    //    - synth（spawn_blocking）：acquire_engine + try_lock + 合成 + 推事件
     //    - forward：mpsc rx → WS sink（owns sink），Done/Error 时自然退出
     //    - watcher：读客户端 cancel/close → 置 cancel → callback 中断合成
     let (event_tx, event_rx) = tokio::sync::mpsc::channel::<TtsStreamEvent>(64);
     let cancel = Arc::new(AtomicBool::new(false));
 
     let model_svc = state.tts_model_service.clone();
-    // clone Arc<Config>（廉价）而非 TtsEngineConfig（含 voices Vec），避免每请求复制 voices
-    let config = state.config.clone();
+    let engine_cfg = std::sync::Arc::new(engine_cfg);
     let model_id_for_closure = model_id.clone();
     let cancel_for_synth = cancel.clone();
     let synth_handle = tokio::task::spawn_blocking(move || {
-        // acquire_instance 失败 → 推 Error 事件（不向上传播，便于 forward 收尾）
-        let inst = match crate::tts::acquire_instance(
+        // acquire_engine 失败 → 推 Error 事件（不向上传播，便于 forward 收尾）
+        let inst = match crate::tts::acquire_engine(
             &model_svc,
             &model_id_for_closure,
-            &config.tts.engine,
+            &engine_cfg,
             length_scale,
         ) {
             Ok(i) => i,
@@ -166,36 +177,34 @@ async fn run_tts_stream_session(socket: WebSocket, state: AppState) {
                 return;
             }
         };
-        // per-request opts（reference 解码 CPU，放 spawn_blocking）；Kokoro 走 sid，ZipVoice 克隆
+        // per-request opts（reference 解码 CPU，放 spawn_blocking）；克隆参考按后端解析
         let opts = TtsOptions {
             sid,
             speed,
             num_steps,
-            reference: match backend {
-                TtsBackend::Kokoro => None,
-                TtsBackend::ZipVoice => match crate::tts::resolve_reference(
-                    voice.as_deref(),
-                    reference_audio.as_deref(),
-                    reference_text.as_deref(),
-                ) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = event_tx.blocking_send(TtsStreamEvent::Error {
-                            message: format!("reference 解析失败: {e}"),
-                        });
-                        return;
-                    }
-                },
+            reference: match crate::tts::resolve_reference_for_backend(
+                engine_cfg.backend,
+                voice.as_deref(),
+                reference_audio.as_deref(),
+                reference_text.as_deref(),
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = event_tx.blocking_send(TtsStreamEvent::Error {
+                        message: format!("reference 解析失败: {e}"),
+                    });
+                    return;
+                }
             },
+            tensa: tensa_params,
             ..Default::default()
         };
         // try_lock：引擎被上一个超时会话的孤儿合成任务占用时快速失败，
         // 不排队挂死（孤儿持锁最多一个 chunk 周期——见 streaming.rs 的
         // try_send 语义；但排队本身也会耗尽本会话的 synth_timeout 预算）
-        let guard = match inst.try_lock() {
+        let guard = match inst.try_lock_synth() {
             Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
+            Err(_) => {
                 let _ = event_tx.blocking_send(TtsStreamEvent::Error {
                     message: "TTS 引擎忙（其它会话占用），请稍后重试".to_string(),
                 });
@@ -203,7 +212,7 @@ async fn run_tts_stream_session(socket: WebSocket, state: AppState) {
             }
         };
         // 错误已在内部映射成 TtsStreamEvent::Error 推给 forward；此处忽略返回
-        let _ = synthesize_streaming(&*guard, opts, stream_cfg, event_tx, cancel_for_synth);
+        let _ = synthesize_streaming(&guard, opts, stream_cfg, event_tx, cancel_for_synth);
     });
 
     // forward：owns sink，收到 Done 退出

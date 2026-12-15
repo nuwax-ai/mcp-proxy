@@ -89,6 +89,10 @@ impl TtsModelService {
         match engine.backend {
             TtsBackend::Kokoro => self.ensure_kokoro(model_id),
             TtsBackend::ZipVoice => self.ensure_zipvoice(model_id, &engine.zipvoice),
+            // tensa：目录由 tts.engine.tensa.*.model_dir 决定（与 model_id 无关），此处只做就绪校验
+            TtsBackend::VoxCpm | TtsBackend::IndexTts => {
+                crate::tts::TensaTtsLoadParams::from_config(engine, engine.backend).map(|_| ())
+            }
         }
     }
 
@@ -103,6 +107,9 @@ impl TtsModelService {
             TtsBackend::ZipVoice => self
                 .resolve_zipvoice(model_id, &engine.zipvoice)
                 .map(TtsModelPaths::ZipVoice),
+            TtsBackend::VoxCpm | TtsBackend::IndexTts => Err(TtsError::InvalidInput(
+                "tensa 后端不走 sherpa 路径（请用 tts::acquire_engine）".into(),
+            )),
         }
     }
 

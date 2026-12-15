@@ -106,7 +106,13 @@ impl ConfigRsLoader {
                 "whisper.engine.backend",
                 "VOICE_CLI_WHISPER__ENGINE__BACKEND",
             );
-            Self::tensa_auto_fallback(&mut config, stt_explicit);
+            let tts_explicit = Self::key_set_explicitly(
+                config_path,
+                env,
+                "tts.engine.backend",
+                "VOICE_CLI_TTS__ENGINE__BACKEND",
+            );
+            Self::tensa_auto_fallback(&mut config, stt_explicit, tts_explicit);
         }
 
         // 6. Apply CLI overrides (highest priority)
@@ -152,8 +158,8 @@ impl ConfigRsLoader {
 
     /// 平台默认选中 tensa 但模型目录未就绪时回退到 CPU 引擎（warn 一条可操作的提示）。
     #[cfg(tensa_available)]
-    fn tensa_auto_fallback(config: &mut Config, stt_explicit: bool) {
-        use crate::models::config::SttBackend;
+    fn tensa_auto_fallback(config: &mut Config, stt_explicit: bool, tts_explicit: bool) {
+        use crate::models::config::{SttBackend, TtsBackend};
         if config.whisper.engine.backend == SttBackend::Tensa && !stt_explicit {
             let dir = config
                 .whisper
@@ -168,6 +174,32 @@ impl ConfigRsLoader {
                     （国内可设 HF_ENDPOINT=https://hf-mirror.com）"
                 );
                 config.whisper.engine.backend = SttBackend::Whisper;
+            }
+        }
+        // TTS 同理：平台默认选中 tensa 引擎但模型未就绪 → 回退 Kokoro
+        if config.tts.enabled && config.tts.engine.backend.is_tensa() && !tts_explicit {
+            let backend = config.tts.engine.backend;
+            let dir = config
+                .tts
+                .engine
+                .tensa
+                .resolve_model_dir(backend, &config.tts.engine.models_dir);
+            let ready = dir.is_some_and(|d| {
+                let probe = match backend {
+                    TtsBackend::VoxCpm => "config.json",
+                    TtsBackend::IndexTts => "gpt_int8.safetensors",
+                    _ => unreachable!("is_tensa 已保证"),
+                };
+                d.join(probe).is_file()
+            });
+            if !ready {
+                tracing::warn!(
+                    backend = ?backend,
+                    "tts.engine.backend 平台默认为 tensa 引擎但模型未就绪且未显式配置：已自动回退 kokoro。\
+                     下载对应 HF snapshot（tensa pull voxcpm / tensa pull indextts）后重启即可启用\
+                    （国内可设 HF_ENDPOINT=https://hf-mirror.com）"
+                );
+                config.tts.engine.backend = TtsBackend::Kokoro;
             }
         }
     }

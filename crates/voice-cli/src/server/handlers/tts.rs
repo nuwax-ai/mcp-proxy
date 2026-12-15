@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// TTS 同步合成端点（sherpa-onnx Kokoro）。
+/// TTS 同步合成端点（sherpa-onnx Kokoro / ZipVoice；GPU 构建默认 tensa VoxCPM2）。
 /// POST /api/v1/tts
 ///
 /// 返回二进制音频（wav / pcm_s16le）。失败时返回 HttpResult JSON 错误。
@@ -10,8 +10,11 @@ use super::*;
     post,
     path = "/api/v1/tts",
     tag = "TTS",
-    summary = "同步文本转语音（sherpa-onnx Kokoro）",
-    description = "将文本合成为语音，直接返回二进制音频（wav / pcm_s16le）",
+    summary = "同步文本转语音",
+    description = "将文本合成为语音，直接返回二进制音频（wav / pcm_s16le）。\
+                   model=voxcpm|indextts|kokoro|zipvoice 按请求选后端（缺省用 config）；\
+                   tensa 后端支持 instruct（VoxCPM 风格指令）/ emotion（IndexTTS 8 类情感）\
+                   / cfg_value / inference_timesteps，克隆只需 reference_audio（reference_text 可选）",
     request_body = TtsSyncRequest,
     responses(
         (status = 200, description = "合成成功，返回二进制音频", content_type = "audio/wav"),
@@ -54,13 +57,18 @@ pub async fn tts_sync_handler(
     info!(text_len = text.len(), "TTS sync request received");
 
     let engine = &state.config.tts.engine;
-    let model_id = request
-        .model
-        .clone()
-        .unwrap_or_else(|| engine.default_model.clone());
+    // 请求 `model` 为后端名时覆盖后端；否则视为 sherpa 模型 id（原有语义）
+    let (engine_cfg, model_id) =
+        crate::tts::resolve_request_backend(engine, request.model.as_deref());
+    if engine_cfg.backend.is_tensa() && request.sid.is_some() {
+        warn!(
+            "tts: backend {:?} 不使用 sid（已忽略；tensa 用 voice / reference_audio 选音色）",
+            engine_cfg.backend
+        );
+    }
 
     // ensure_model：缺失即 400，附手动放置指引（Fail Fast，早于 spawn_blocking）
-    if let Err(e) = state.tts_model_service.ensure_model(&model_id, engine) {
+    if let Err(e) = state.tts_model_service.ensure_model(&model_id, &engine_cfg) {
         return Ok(HttpResult::<String>::from(VoiceCliError::from(e)).into_response());
     }
 
@@ -74,36 +82,41 @@ pub async fn tts_sync_handler(
     // per-request 参数（reference 解码 CPU 密集，随 synth 一起放 spawn_blocking）
     let sid = request.sid.unwrap_or(engine.default_sid);
     let speed = request.speed.unwrap_or(engine.default_speed);
-    let backend = engine.backend;
+    let backend = engine_cfg.backend;
     let num_steps = engine.zipvoice.num_steps;
     let voice = request.voice.clone();
     let reference_audio = request.reference_audio.clone();
     let reference_text = request.reference_text.clone();
+    let tensa_params = crate::tts::TtsSynthParams::from_request(
+        voice.clone(),
+        request.instruct.clone(),
+        request.emotion.clone(),
+        request.cfg_value,
+        request.inference_timesteps,
+    );
 
-    // 同步合成走 spawn_blocking（sherpa-onnx 是同步阻塞 C 调用）
+    // 同步合成走 spawn_blocking（sherpa-onnx / tensa 都是同步阻塞调用）
     let model_svc = state.tts_model_service.clone();
-    // clone Arc<Config>（廉价）而非 TtsEngineConfig（含 voices Vec），避免每请求复制 voices
-    let config = state.config.clone();
+    let engine_cfg = std::sync::Arc::new(engine_cfg);
     let result = tokio::task::spawn_blocking(move || -> std::result::Result<_, VoiceCliError> {
         let opts = TtsOptions {
             sid,
             speed,
             num_steps,
-            reference: match backend {
-                TtsBackend::Kokoro => None,
-                // resolve_reference：reference_audio 优先 → voice 预置 → 回退首个预置 → Err
-                TtsBackend::ZipVoice => resolve_reference(
-                    voice.as_deref(),
-                    reference_audio.as_deref(),
-                    reference_text.as_deref(),
-                )?,
-            },
+            // 按后端解析克隆参考：Kokoro 无；ZipVoice 必填；tensa 可选（voice 透传）
+            reference: crate::tts::resolve_reference_for_backend(
+                backend,
+                voice.as_deref(),
+                reference_audio.as_deref(),
+                reference_text.as_deref(),
+            )?,
+            tensa: tensa_params,
             ..Default::default()
         };
         let (bytes, sample_rate, _n) = crate::tts::synth_to_bytes(
             &model_svc,
             &model_id,
-            &config.tts.engine,
+            &engine_cfg,
             &text,
             &opts,
             length_scale,
@@ -135,14 +148,15 @@ pub async fn tts_sync_handler(
 /// TTS 音色列表端点。
 /// GET /api/v1/tts/voices
 ///
-/// 返回当前模型的音色数（`num_speakers()`）。具体音色名映射 v1 暂不维护（用 sid 索引）。
+/// 返回当前后端的音色：Kokoro `num_speakers`（sid 索引）；ZipVoice 预置 profile 名；
+/// tensa（VoxCPM / IndexTTS）返回 `voices: [{id, name, kind}]`。
 #[utoipa::path(
     get,
     path = "/api/v1/tts/voices",
     tag = "TTS",
     summary = "查询 TTS 可用音色数",
     responses(
-        (status = 200, description = "返回音色数（JSON: {model, num_speakers}）", content_type = "application/json"),
+        (status = 200, description = "返回音色（JSON: {model, backend, num_speakers, voices?[]}）", content_type = "application/json"),
         (status = 503, description = "TTS 未启用 / 模型未就绪", body = HttpResult<String>)
     ),
 )]
@@ -156,16 +170,37 @@ pub async fn tts_voices_handler(
     // clone Arc<Config>（廉价）而非 TtsEngineConfig（含 voices Vec），避免每请求复制 voices
     let config = state.config.clone();
     let model_id = config.tts.engine.default_model.clone();
-    if let Err(e) = state
-        .tts_model_service
-        .ensure_model(&model_id, &config.tts.engine)
-    {
+    let engine = &config.tts.engine;
+    if engine.backend.is_tensa() {
+        // tensa：音色目录不需要加载权重（presets / 已保存档案）
+        let params = match crate::tts::TensaTtsLoadParams::from_config(engine, engine.backend) {
+            Ok(p) => p,
+            Err(e) => return Ok(HttpResult::<String>::from(VoiceCliError::from(e)).into_response()),
+        };
+        let voices = match crate::tts::tensa_voice_catalog(&params) {
+            Ok(v) => v,
+            Err(e) => return Ok(HttpResult::<String>::from(VoiceCliError::from(e)).into_response()),
+        };
+        let body = serde_json::json!({
+            "model": &model_id,
+            "backend": crate::tts::tensa_backend_name(engine.backend),
+            "num_speakers": voices.len(),
+            "voices": voices,
+            "hint": "请求传 voice:<id>，或 reference_audio(base64 WAV) 零样本克隆"
+        });
+        return Ok(axum::response::Response::builder()
+            .status(200)
+            .header("Content-Type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .map_err(|e| VoiceCliError::TtsError(format!("构建响应失败: {e}")))?);
+    }
+    if let Err(e) = state.tts_model_service.ensure_model(&model_id, engine) {
         return Ok(HttpResult::<String>::from(VoiceCliError::from(e)).into_response());
     }
 
     // Kokoro：num_speakers（加载引擎取）；ZipVoice：预置音色名（克隆引擎无内置 speaker）
     let model_svc = state.tts_model_service.clone();
-    let backend = config.tts.engine.backend;
+    let backend = engine.backend;
     let body =
         tokio::task::spawn_blocking(move || -> std::result::Result<serde_json::Value, VoiceCliError> {
             Ok(match backend {
@@ -187,6 +222,8 @@ pub async fn tts_voices_handler(
                         "hint": "克隆引擎：请求传 voice:<预置名> 或 reference_audio(base64 WAV) 动态克隆"
                     })
                 }
+                // 上面已提前 return；防御未来把 tensa 分支挪走
+                TtsBackend::VoxCpm | TtsBackend::IndexTts => unreachable!("tensa handled above"),
             })
         })
         .await
@@ -238,12 +275,11 @@ pub async fn tts_async_handler(
     }
 
     let engine = &state.config.tts.engine;
-    let model_id = request
-        .model
-        .clone()
-        .unwrap_or_else(|| engine.default_model.clone());
+    // 请求 `model` 为后端名时覆盖后端；否则视为 sherpa 模型 id（原有语义）
+    let (engine_cfg, model_id) =
+        crate::tts::resolve_request_backend(engine, request.model.as_deref());
     // ensure_model：缺失即拒（Fail Fast，不进队列空跑）
-    if let Err(e) = state.tts_model_service.ensure_model(&model_id, engine) {
+    if let Err(e) = state.tts_model_service.ensure_model(&model_id, &engine_cfg) {
         return HttpResult::<TtsTaskResponse>::from(VoiceCliError::from(e));
     }
 
@@ -264,6 +300,10 @@ pub async fn tts_async_handler(
         voice: request.voice,
         reference_audio: request.reference_audio,
         reference_text: request.reference_text,
+        instruct: request.instruct,
+        emotion: request.emotion,
+        cfg_value: request.cfg_value,
+        inference_timesteps: request.inference_timesteps,
         created_at: Utc::now(),
     };
     let estimated = task.estimate_duration_secs();

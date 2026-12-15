@@ -84,7 +84,6 @@ pub fn synthesize_streaming<S: Synthesizer>(
         return Ok(()); // 接收方已关闭（client 断开），直接结束
     }
 
-    let gen_cfg = opts.to_generation_config();
     // callback：把引擎给的样本 chunk 经 mpsc 推出；cancel 置位时返回 false 中断。
     // 不依赖增量假设——即使 callback 给全集，也只是一次大 Audio 帧（等价整段合成）。
     let tx_cb = tx.clone();
@@ -117,7 +116,7 @@ pub fn synthesize_streaming<S: Synthesizer>(
         true
     };
 
-    let result = synth.generate(&clean_text, &gen_cfg, Some(callback));
+    let result = synth.generate(&clean_text, &opts, Some(callback));
 
     match result {
         Some(total_samples) => {
@@ -143,7 +142,6 @@ pub fn synthesize_streaming<S: Synthesizer>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sherpa_onnx::GenerationConfig;
 
     /// mock 引擎：按预设 chunks 顺序喂给 callback；fail=true 直接返回 None。
     struct MockSynthesizer {
@@ -159,7 +157,7 @@ mod tests {
         fn generate<F>(
             &self,
             _text: &str,
-            _cfg: &GenerationConfig,
+            _opts: &TtsOptions,
             mut callback: Option<F>,
         ) -> Option<usize>
         where

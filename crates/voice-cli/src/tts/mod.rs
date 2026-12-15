@@ -26,6 +26,7 @@ pub mod pipeline;
 pub mod reference_profiles;
 pub mod streaming;
 pub mod synthesizer;
+pub mod tensa_engine;
 
 pub use audio_encode::{AudioFormat, encode, to_pcm_s16le as to_pcm_bytes};
 pub use engine_pool::{
@@ -34,8 +35,11 @@ pub use engine_pool::{
 };
 pub use error::TtsError;
 pub use model_service::{KokoroPaths, TtsModelPaths, TtsModelService, ZipVoicePaths};
-pub use options::TtsOptions;
-pub use pipeline::{acquire_instance, synth_to_bytes};
+pub use options::{INDEXTTS_EMOTIONS, TtsOptions, TtsSynthParams, resolve_reference_for_backend};
+pub use pipeline::{
+    EngineBusy, TtsEngine, TtsEngineGuard, acquire_engine, acquire_instance,
+    resolve_request_backend, synth_to_bytes,
+};
 pub use reference_profiles::{
     ZipVoiceRef, from_base64_wav as decode_reference_wav, init as init_reference_profiles,
     lookup as lookup_reference_profile, profile_names as reference_profile_names,
@@ -43,3 +47,7 @@ pub use reference_profiles::{
 };
 pub use streaming::{TtsStreamConfig, TtsStreamEvent, synthesize_streaming};
 pub use synthesizer::{SynthesizedAudio, Synthesizer, synthesize};
+pub use tensa_engine::{TensaTtsLoadParams, VoiceInfo, backend_as_str as tensa_backend_name};
+pub use tensa_engine::{
+    get_or_init_engine as tensa_get_or_init_engine, voice_catalog as tensa_voice_catalog,
+};
