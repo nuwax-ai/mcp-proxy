@@ -29,7 +29,13 @@ esac
 # voice-cli 额外 cargo features（空格分隔；默认空 = CPU bundle）。例：
 #   VOICE_CLI_FEATURES=tensa       → macOS Metal tensa bundle（见 pack-voice-cli-tensa.sh）
 #   VOICE_CLI_FEATURES=tensa-cuda  → Linux NVIDIA tensa bundle
-VOICE_CLI_FEATURES="${VOICE_CLI_FEATURES:-}"
+# macOS 内嵌二进制默认带 tensa（Metal）：GPU 构建默认后端即 tensa，模型未就绪时加载期自动回退
+# whisper/kokoro，故对无模型用户行为与 CPU 二进制一致（方案 A：不新增档位）。
+if [[ "$VENDOR_KEY" == darwin-arm64 ]]; then
+  VOICE_CLI_FEATURES="${VOICE_CLI_FEATURES-tensa}"
+else
+  VOICE_CLI_FEATURES="${VOICE_CLI_FEATURES:-}"
+fi
 VOICE_CLI_CARGO_ARGS=()
 if [[ -n "$VOICE_CLI_FEATURES" ]]; then
   VOICE_CLI_CARGO_ARGS=(--features "$VOICE_CLI_FEATURES")

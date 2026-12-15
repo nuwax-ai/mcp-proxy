@@ -96,6 +96,18 @@ pub fn run() -> Result<()> {
                  voice-cli install will fall back to the Vulkan/CPU tier)"
             );
         }
+        // CUDA bundle 自带 tensa GPU 后端（Cohere STT / VoxCPM / IndexTTS），运行时需驱动自带 libnvrtc
+        if has_smi {
+            let nvrtc_ok = crate::cli::linux_gpu::linux_nvrtc_available();
+            let hint = crate::cli::linux_gpu::nvrtc_report(nvrtc_ok);
+            if hint.is_empty() {
+                println!(
+                    "  tensa env:  OK (libnvrtc found — tensa GPU backend available, models: voice-cli model download tensa-*)"
+                );
+            } else {
+                println!("  tensa env:  INFO ({hint})");
+            }
+        }
         let (loader_ok, gpu_ok) = crate::cli::linux_gpu::linux_vulkan_runtime_available();
         let cuda_ok = has_smi && cublas_ok;
         if !gpu_ok {

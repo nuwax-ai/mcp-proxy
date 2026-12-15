@@ -1,21 +1,15 @@
 #!/usr/bin/env bash
-# Build + pack a voice-cli **tensa GPU bundle**（与 pack-voice-cli-cuda-linux-x64.sh 同构）。
+# Build + pack the voice-cli **tensa GPU bundle for macOS (Apple Silicon, Metal)**.
 #
-# 两个平台切片：
-#   darwin-arm64   → --features tensa       （Apple Metal；需完整 Xcode 的 `xcrun metal`）
-#   linux-x64      → --features tensa-cuda  （NVIDIA CUDA via NVRTC，编译期无需 CUDA SDK；
-#                                            运行时需驱动自带 libnvrtc.so，SM80+）
-#
-# 两档都仍含 sherpa-onnx CPU 引擎（Kokoro / ZipVoice / SenseVoice …）作为回退，故伴生 .so/.dylib
-# 与 CPU bundle 相同。
+# Linux 的 GPU 档（CUDA bundle）走方案 A：在现有 cuda 打包流程上加 `tensa-cuda` feature
+# （见 doc/MAINTAINER.md「Linux CUDA / tensa」），不单独出包。
 #
 # Output:
-#   dist/voice-cli/v{VERSION}/voice-cli-tensa-{platform}-{VERSION}.tar.gz (+ .meta.json)
+#   dist/voice-cli/v{VERSION}/voice-cli-tensa-darwin-arm64-{VERSION}.tar.gz (+ .meta.json)
 #
 # Usage:
-#   bash scripts/ci/pack-voice-cli-tensa.sh darwin-arm64 [VERSION]
-#   bash scripts/ci/pack-voice-cli-tensa.sh linux-x64 [VERSION]
-#   bash scripts/ci/pack-voice-cli-tensa.sh --src <staging-dir> linux-x64 0.2.26   # 只打包不构建
+#   bash scripts/ci/pack-voice-cli-tensa.sh [VERSION]
+#   bash scripts/ci/pack-voice-cli-tensa.sh --src <staging-dir> [VERSION]   # 只打包不构建
 #
 # macOS 构建前置：Command Line Tools 不带 `metal` 编译器。若 `xcode-select -p` 指向 CLT，
 # 脚本自动设 `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`（可用环境变量覆盖）。
@@ -43,7 +37,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h | --help)
-      sed -n '2,20p' "$0"
+      sed -n '2,18p' "$0"
       exit 0
       ;;
     *)
@@ -52,26 +46,17 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
-PLATFORM="${POSITIONAL[0]:-}"
-case "$PLATFORM" in
-  darwin-arm64)
-    RUST_TARGET="aarch64-apple-darwin"
-    FEATURES="tensa"
-    COMPANION=(libsherpa-onnx-c-api.dylib libonnxruntime.dylib)
-    ;;
-  linux-x64)
-    RUST_TARGET="x86_64-unknown-linux-gnu"
-    FEATURES="tensa-cuda"
-    COMPANION=(libsherpa-onnx-c-api.so libsherpa-onnx-cxx-api.so libonnxruntime.so)
-    ;;
-  *) die "usage: pack-voice-cli-tensa.sh <darwin-arm64|linux-x64> [VERSION]" ;;
-esac
+PLATFORM="darwin-arm64"
+VERSION_ARG="${POSITIONAL[0]:-}"
+RUST_TARGET="aarch64-apple-darwin"
+FEATURES="tensa"
+COMPANION=(libsherpa-onnx-c-api.dylib libonnxruntime.dylib)
 
 # 默认版本取 manifest assetVersion（同 cuda pack 脚本；发版前先 bump assetVersion）
 MANIFEST_JSON="$ROOT/npm/deploy-installer/vendor/templates/manifest.json"
 ASSET_VERSION="$(MANIFEST_JSON="$MANIFEST_JSON" node -e \
   "console.log(JSON.parse(require('fs').readFileSync(process.env.MANIFEST_JSON,'utf8')).assetVersion || '')")"
-VERSION="${POSITIONAL[1]:-$ASSET_VERSION}"
+VERSION="${VERSION_ARG:-$ASSET_VERSION}"
 VERSION="${VERSION%%-*}"
 [[ -n "$ASSET_VERSION" ]] || die "manifest.json has no assetVersion"
 [[ "$VERSION" == "$ASSET_VERSION" ]] || \
@@ -84,7 +69,7 @@ STAGE_DIR="$OUTPUT_DIR/${PLATFORM}-tensa"
 
 if [[ "$BUILD" == 1 ]]; then
   log "voice-cli tensa ${PLATFORM} build (features: ${FEATURES})"
-  if [[ "$PLATFORM" == darwin-arm64 ]] && [[ -z "${DEVELOPER_DIR:-}" ]] \
+  if [[ -z "${DEVELOPER_DIR:-}" ]] \
     && [[ "$(xcode-select -p 2>/dev/null)" == *CommandLineTools ]] \
     && [[ -d /Applications/Xcode.app/Contents/Developer ]]; then
     export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
@@ -100,10 +85,6 @@ if [[ "$BUILD" == 1 ]]; then
     [[ -f "$REL/$lib" ]] || die "missing $REL/$lib"
     cp "$REL/$lib" "$STAGE_DIR/"
   done
-  if [[ "$PLATFORM" == linux-x64 ]]; then
-    log "stripping linux slice"
-    strip "$STAGE_DIR"/* 2>/dev/null || true
-  fi
   SRC_DIR="$STAGE_DIR"
 fi
 

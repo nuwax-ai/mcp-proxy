@@ -260,11 +260,18 @@ manifest 模板已带 `sensevoiceModels` 键（`npm/deploy-installer/vendor/temp
 > 打包布局必须是**顶层 `models/`**（与 whisper-ggml 包同款约定：安装器解压到 install_dir），
 > verify 脚本会校验这一点。
 
-### Linux CUDA（二期）
+### Linux CUDA / tensa GPU（GPU 档 = 全集 bundle）
 
 | manifest 键 | OSS 文件 | 说明 |
 |-------------|----------|------|
-| `voiceCliCuda.linux-x64` | `v{version}/voice-cli-cuda-linux-x64-{version}.tar.gz` | binary（whisper ggml-cuda 静态链入）+ libsherpa CPU `.so` ×2 + onnxruntime GPU providers `.so` ×2，~370MB |
+| `voiceCliCuda.linux-x64` | `v{version}/voice-cli-cuda-linux-x64-{version}.tar.gz` | binary（whisper ggml-cuda 静态链入 **+ tensa CUDA 后端**：Cohere Transcribe 2 STT / VoxCPM2 / IndexTTS-2.5 TTS）+ libsherpa CPU `.so` ×2 + onnxruntime GPU providers `.so` ×2，~400MB |
+
+> **GPU 档即 tensa 全集**（方案 A，不新增档位）：GPU 构建下 voice-cli 的 STT / 流式 / TTS 三个后端默认即
+> tensa；tensa 模型未就绪时加载期**自动回退** whisper / sherpa（启动日志给出 `voice-cli model download
+> tensa-*` 提示），故对未下载 tensa 模型的用户行为与旧 cuda 档一致。tensa CUDA 运行时只需 NVIDIA 驱动
+> 自带 `libnvrtc.so`（≥ 12.x；`deploy-installer doctor` 的 `tensa env` 行会探测），**不需要 cudnn**。
+> macOS 内嵌二进制（`darwin-arm64`）由 CI 默认 `VOICE_CLI_FEATURES=tensa` 构建（Metal），同样自动回退。
+> 详见 `crates/voice-cli/docs/TENSA.md`。
 
 **构建配方**（编译机 192.168.32.226：GTX 1080 Ti + CUDA 12.6 toolkit + driver 580——有真卡可本机实测 GPU 推理；编译期无需 N 卡可用任意带 nvcc 的 Linux x86_64）：
 
@@ -274,14 +281,17 @@ manifest 模板已带 `sensevoiceModels` 键（`npm/deploy-installer/vendor/temp
 # （sensevoice/fireredasr2/funasrnano/qwen3asr）的 GPU providers 仅运行时需要
 export PATH="$HOME/.cargo/bin:/usr/local/cuda/bin:$PATH" CUDA_PATH=/usr/local/cuda
 # 架构 61=1080Ti/75=20系/80=A6000/86=30系/89=4090（4090 实测须真机；sm_89 与 61 同链路）
+# tensa-cuda：tensa GPU 后端（NVRTC 运行时编译 kernel，编译期无需 CUDA SDK；SM80+ 推荐，A6000=SM86）
 RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN" \
   GGML_NATIVE=OFF \
   CMAKE_CUDA_ARCHITECTURES="61;75;80;86;89" \
-  cargo build --release -p voice-cli --features cuda
+  cargo build --release -p voice-cli --features cuda,tensa-cuda
 # 验证（必做）
 readelf -d target/release/voice-cli | grep RUNPATH   # 应含 $ORIGIN
 # GPU 实测（编译机有卡时）：临时目录放 binary+so+config（独立端口）→ server run →
-# transcribe → 日志应出现 ggml_cuda_init: found 1 CUDA devices
+# transcribe → 日志应出现 ggml_cuda_init: found 1 CUDA devices（whisper 路径）
+#           以及 tensa GPU backend ready / tensa ASR engine ready（tensa 默认路径；需先
+#           voice-cli model download tensa-cohere，否则启动日志提示已自动回退 whisper）
 # providers_cuda/shared 两枚 .so 来自 sherpa-onnx CUDA 预编译包（SHERPA_ONNX_LIB_DIR），
 # 供全部 sherpa-onnx 引擎（含 sensevoice）走 GPU；详见 crates/voice-cli/deploy/README.md
 ```

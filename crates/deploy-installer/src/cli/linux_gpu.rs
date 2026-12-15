@@ -102,6 +102,26 @@ pub fn linux_cuda_runtime_available() -> (bool, bool) {
     (has_smi, cublas_in_toolkit || cublas_in_ldconfig)
 }
 
+/// ldconfig 缓存是否含 `libnvrtc.so`（tensa CUDA 后端运行时依赖；由 **NVIDIA 驱动**自带，
+/// 不需要 CUDA toolkit）。仅信息提示，不参与档位判定（CUDA bundle 门槛仍是 nvidia-smi + libcublas）。
+pub fn linux_nvrtc_available() -> bool {
+    Command::new("ldconfig")
+        .arg("-p")
+        .output()
+        .ok()
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("libnvrtc.so"))
+}
+
+/// 纯函数：libnvrtc 探测结果 → doctor 提示（空串 = 可用）。
+pub fn nvrtc_report(nvrtc_ok: bool) -> String {
+    if nvrtc_ok {
+        String::new()
+    } else {
+        "未找到 libnvrtc.so（tensa GPU 后端运行时依赖，随 NVIDIA 驱动 ≥ 12.x 提供）——\n  CUDA bundle 将自动回退 CPU 引擎（whisper / sherpa）；升级驱动后可用 tensa"
+            .into()
+    }
+}
+
 /// 纯函数：CUDA 预检结果 → 提示文案（四分支单测；空串 = 预检通过无需提示）。
 pub fn cuda_preflight_report(has_smi: bool, cublas_ok: bool) -> String {
     match (has_smi, cublas_ok) {
@@ -252,6 +272,8 @@ mod tests {
     #[test]
     fn cuda_preflight_report_all_branches() {
         assert_eq!(cuda_preflight_report(true, true), "");
+        assert!(nvrtc_report(true).is_empty());
+        assert!(nvrtc_report(false).contains("libnvrtc"));
         assert!(cuda_preflight_report(true, false).contains("cuda-toolkit"));
         assert!(cuda_preflight_report(false, true).contains("nvidia-smi"));
         assert!(cuda_preflight_report(false, false).contains("均缺失"));
