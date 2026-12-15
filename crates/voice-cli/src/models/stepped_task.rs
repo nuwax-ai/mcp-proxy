@@ -296,6 +296,9 @@ impl From<SerializableTranscriptionResult> for crate::models::TranscriptionRespo
             duration: Some(result.audio_duration as f32 / 1000.0), // Convert from ms to seconds
             processing_time: 0.0,                                  // Will be set by the handler
             metadata: None,
+            // 旧版可序列化结构不含词级时间戳 / tensa 模式
+            words: None,
+            mode: None,
         }
     }
 }

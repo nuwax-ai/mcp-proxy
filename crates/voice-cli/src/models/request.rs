@@ -94,6 +94,26 @@ pub struct TranscriptionResponse {
     /// 音视频元数据信息
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<AudioVideoMetadata>,
+    /// 词级时间戳（仅 tensa 后端填充；其它引擎为 `None`，JSON 中省略）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<Vec<WordTimestamp>>,
+    /// tensa 转写模式：`clean`（去口水词）/ `verbatim`（逐字）。仅 tensa 后端填充
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// 词级时间戳（tensa Cohere Transcribe 2 的 CTC + boundary 对齐输出）
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
+pub struct WordTimestamp {
+    /// Start time in seconds
+    #[schema(example = 0.0)]
+    pub start: f32,
+    /// End time in seconds
+    #[schema(example = 0.3)]
+    pub end: f32,
+    /// Word or CJK token surface text
+    #[schema(example = "Hello")]
+    pub text: String,
 }
 
 /// Individual segment in transcription

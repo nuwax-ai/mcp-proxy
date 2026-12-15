@@ -335,18 +335,103 @@ pub enum OutputScript {
 /// transcribe-rs `ort` 通道需 `--features sensevoice`，已废弃迁移至此）。
 ///
 /// **backend 只管批量**：`/transcribe`、`/api/v1/tasks/transcribe` 用 backend。
-/// **流式端点** `/api/v1/stream/transcribe`（WS）**恒走 whisper**（LA2 真流式；sherpa
-/// 是离线模型无流式能力），与 backend 解耦 —— 故 `backend: sensevoice` 时批量=sensevoice、
-/// 流式=whisper，一个进程两不耽误。
+/// **流式端点** `/api/v1/stream/transcribe`（WS）由 `whisper.streaming.engine` 独立决定
+/// （默认 whisper；LA2 真流式。sherpa 是离线模型无流式能力），与 backend 解耦 ——
+/// 故 `backend: sensevoice` 时批量=sensevoice、流式=whisper，一个进程两不耽误。
+///
+/// **默认值随平台切换**（`cfg(tensa_available)`：`--features tensa` + macOS 或 `--features tensa-cuda`）：
+/// GPU 构建默认 [`SttBackend::Tensa`]（Cohere Transcribe 2 via tensa），CPU 构建默认 `Whisper`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SttBackend {
-    #[default]
+    #[cfg_attr(not(tensa_available), default)]
     Whisper,
     SenseVoice,
     FireRedAsr2,
     FunAsrNano,
     Qwen3Asr,
+    /// tensa GPU 后端：Cohere Transcribe 2（Metal / CUDA）。需 `cfg(tensa_available)` 构建，
+    /// 否则 `Config::validate()` 报错；配置见 [`TensaSttConfig`]
+    #[cfg_attr(tensa_available, default)]
+    Tensa,
+}
+
+/// tensa STT（Cohere Transcribe 2）权重精度（model-level；加载时决定，不可运行时切换）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TensaPrecision {
+    /// BF16（nano 推荐，~1.1–1.6 GiB）
+    #[default]
+    Bf16,
+    /// INT8 量化
+    Q8,
+    /// INT4 量化
+    Q4,
+}
+
+/// tensa STT 转写模式：Cohere Transcribe 2 单次编码、双轨输出。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TensaTranscriptMode {
+    /// 去口水词 / 重复开头的干净文本（默认；面向下游 LLM / 摘要）
+    #[default]
+    Clean,
+    /// 逐字转写（保留 "嗯"、"那个"、重复）
+    Verbatim,
+}
+
+/// tensa STT 配置（仅 [`SttBackend::Tensa`] 生效）。见 spec/TENSA_BACKEND_PLAN.md §3.3。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TensaSttConfig {
+    /// Cohere Transcribe 2 模型目录（HF snapshot 原样：config.json / tokenizer.json /
+    /// model.safetensors(.index.json) / alignment_tokenizer/）。
+    /// `None` = `{whisper.models_dir}/tensa/{DEFAULT_TENSA_ASR_DIR}`
+    #[serde(default)]
+    pub model_dir: Option<String>,
+    /// 权重精度（默认 bf16）
+    #[serde(default)]
+    pub precision: TensaPrecision,
+    /// 引擎池大小：1 = 单实例串行（GPU 通常够用，Cohere ~100× RT）；>1 = N 实例 N× 显存
+    #[serde(default = "default_tensa_pool_size")]
+    pub pool_size: usize,
+    /// 启动即加载（false = 首请求懒加载，与 sherpa 池一致）
+    #[serde(default)]
+    pub preload: bool,
+    /// 默认转写模式（请求 `mode=` 字段可覆盖）
+    #[serde(default)]
+    pub mode: TensaTranscriptMode,
+}
+
+impl Default for TensaSttConfig {
+    fn default() -> Self {
+        Self {
+            model_dir: None,
+            precision: TensaPrecision::default(),
+            pool_size: default_tensa_pool_size(),
+            preload: false,
+            mode: TensaTranscriptMode::default(),
+        }
+    }
+}
+
+impl TensaSttConfig {
+    /// 解析 Cohere Transcribe 2 模型目录：显式 `model_dir` 优先，否则
+    /// `{models_dir}/tensa/{DEFAULT_TENSA_ASR_DIR}`（与 sherpa 引擎 `{models_dir}/{engine}/` 布局同构）。
+    pub fn resolve_model_dir(&self, models_dir: &str) -> PathBuf {
+        match &self.model_dir {
+            Some(d) if !d.trim().is_empty() => PathBuf::from(d.trim()),
+            _ => std::path::Path::new(models_dir)
+                .join("tensa")
+                .join(DEFAULT_TENSA_ASR_DIR),
+        }
+    }
+}
+
+/// tensa STT 默认模型目录名（位于 `{whisper.models_dir}/tensa/` 下）。
+pub const DEFAULT_TENSA_ASR_DIR: &str = "cohere-transcribe-2.0-nano";
+
+fn default_tensa_pool_size() -> usize {
+    1
 }
 
 /// FireRedASR2 引擎配置（仅 [`SttBackend::FireRedAsr2`] 生效）。
@@ -520,8 +605,9 @@ pub struct SttEngineConfig {
     /// `simplified` 用 OpenCC 转简（英文/非中文透传不受影响）
     #[serde(default)]
     pub output_script: OutputScript,
-    /// 后端引擎：`whisper`（默认）/ `sensevoice` / `fireredasr2` / `funasrnano` / `qwen3asr`。
-    /// 后三者走 sherpa-onnx（仅批量，流式端点拒绝）。
+    /// 后端引擎：`whisper` / `sensevoice` / `fireredasr2` / `funasrnano` / `qwen3asr` / `tensa`。
+    /// 中间四者走 sherpa-onnx（仅批量）；`tensa` 走 GPU（Metal/CUDA，需 `cfg(tensa_available)` 构建）。
+    /// **默认随平台**：GPU 构建 `tensa`，CPU 构建 `whisper`（见 [`SttBackend::default`]）。
     #[serde(default)]
     pub backend: SttBackend,
     /// SenseVoice 配置（仅 `backend: sensevoice` 生效）
@@ -530,6 +616,9 @@ pub struct SttEngineConfig {
     /// sherpa-onnx ASR 配置（仅 `backend: fireredasr2|funasrnano|qwen3asr` 生效）
     #[serde(default)]
     pub sherpa: SherpaAsrEngineConfig,
+    /// tensa 配置（仅 `backend: tensa` 生效）
+    #[serde(default)]
+    pub tensa: TensaSttConfig,
 }
 
 impl Default for SttEngineConfig {
@@ -545,6 +634,7 @@ impl Default for SttEngineConfig {
             backend: SttBackend::default(),
             sensevoice: SenseVoiceConfig::default(),
             sherpa: SherpaAsrEngineConfig::default(),
+            tensa: TensaSttConfig::default(),
         }
     }
 }
@@ -1208,6 +1298,33 @@ impl Config {
             return Err(crate::VoiceCliError::Config(
                 "streaming.buffer_max_sec must be >= 0".to_string(),
             ));
+        }
+
+        // Validate tensa STT（Fail Fast：backend=tensa 必须 running 在启用 tensa 的构建上）。
+        // 模型目录存在性**不在此校验**（`Config::default()` 在 GPU 构建下默认即 tensa，
+        // 测试 / `server init` 模板不应因模型未下载而失败）：加载期由
+        // `config_rs_integration::tensa_auto_fallback` 处理，请求期由引擎池初始化报明确错误。
+        if matches!(self.whisper.engine.backend, SttBackend::Tensa) {
+            if !crate::tensa::is_available() {
+                return Err(crate::VoiceCliError::Config(
+                    "whisper.engine.backend=tensa，但当前构建未启用 tensa GPU 后端：macOS 请用 \
+                     `--features tensa`，Linux/NVIDIA 请用 `--features tensa-cuda` 重新编译，\
+                     或将 backend 改为 whisper/sensevoice 等 CPU 引擎（见 spec/TENSA_BACKEND_PLAN.md）"
+                        .to_string(),
+                ));
+            }
+            let t = &self.whisper.engine.tensa;
+            if t.pool_size == 0 {
+                return Err(crate::VoiceCliError::Config(
+                    "whisper.engine.tensa.pool_size must be >= 1".to_string(),
+                ));
+            }
+            if t.model_dir.as_deref().is_some_and(|d| d.trim().is_empty()) {
+                return Err(crate::VoiceCliError::Config(
+                    "whisper.engine.tensa.model_dir 不能为空白字符串（留空或不写 = 默认目录）"
+                        .to_string(),
+                ));
+            }
         }
 
         // Validate logging configuration

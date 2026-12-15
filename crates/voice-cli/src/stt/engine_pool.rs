@@ -36,6 +36,8 @@ pub enum SttEngineSpec {
 /// - [`SttInvocation::TranscribeRs`]：走 dyn 池（whisper，`Box<dyn SpeechModel>`）
 /// - [`SttInvocation::Sherpa`]：走 sherpa-onnx 池（SenseVoice / FireRedASR2 / Fun-ASR-Nano /
 ///   Qwen3-ASR，`OfflineRecognizer`），与 transcribe-rs 池独立
+/// - [`SttInvocation::Tensa`]：走 tensa 池（Cohere Transcribe 2，Metal / CUDA，专用线程
+///   actor），执行入口统一为 [`crate::stt::run_tensa_invocation`]
 ///
 /// `spawn_blocking` 闭包 `match invocation` 分两条路径，共享 `to_whisper_samples`，
 /// 统一返回 `TranscriptionResponse`（各自走 `map_transcription_result` / `map_sherpa_recognition_result`）。
@@ -50,6 +52,12 @@ pub enum SttInvocation {
     Sherpa {
         model_id: String,
         load_params: crate::stt::sherpa_engine_pool::SherpaAsrLoadParams,
+    },
+    /// tensa GPU 引擎（Cohere Transcribe 2）。变体在所有构建下都存在（config 可解析），
+    /// 非 `cfg(tensa_available)` 构建执行时返回明确错误。
+    Tensa {
+        model_id: String,
+        load_params: crate::stt::tensa_engine::TensaAsrLoadParams,
     },
 }
 
@@ -106,6 +114,7 @@ pub fn loaded_model_ids() -> Vec<String> {
         .map(|kv| kv.key().model_id.clone())
         .collect();
     ids.extend(WHISPER_CACHE.iter().map(|kv| kv.key().model_id.clone()));
+    ids.extend(crate::stt::tensa_engine::loaded_model_ids());
     ids.sort();
     ids.dedup();
     ids

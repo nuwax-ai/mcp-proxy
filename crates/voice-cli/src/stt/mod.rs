@@ -25,6 +25,7 @@ pub mod sherpa_engine_pool;
 pub mod sherpa_model_paths;
 pub mod sherpa_punc;
 pub mod streaming_session;
+pub mod tensa_engine;
 
 pub use engine_pool::{
     EngineInstance, EngineKey, EnginePool, SttEngineSpec, SttInvocation, WhisperInstance,
@@ -45,10 +46,20 @@ pub use streaming_session::{
     Decoder, SessionConfig, SessionError, StreamEvent, StreamingSession, WhisperDecoder,
     build_streaming_decoder,
 };
+pub use tensa_engine::{
+    TensaAsrLoadParams, TensaRequestOptions,
+    invocation_from_config as tensa_invocation_from_config,
+    request_options as tensa_request_options, run_invocation as run_tensa_invocation,
+};
 
 use crate::models::config::OutputScript;
-use crate::models::request::{Segment, TranscriptionResponse};
+use crate::models::request::{Segment, TranscriptionResponse, WordTimestamp};
 use sherpa_onnx::OfflineRecognizerResult;
+
+/// tensa 词→段聚合：相邻词静音间隔超过此值（秒）切新段。
+pub const WORD_GAP_SEGMENT_S: f64 = 0.8;
+/// tensa 词→段聚合：单段时长上限（秒），超过强制切分（对齐 whisper 段级粒度）。
+pub const MAX_SEGMENT_DURATION_S: f64 = 30.0;
 
 /// 清空全部 STT 引擎缓存（transcribe-rs dyn 池 + 流式 whisper 池 + sherpa-onnx 池），释放模型内存。
 ///
@@ -57,6 +68,103 @@ use sherpa_onnx::OfflineRecognizerResult;
 pub fn clear_all_caches() {
     engine_pool::clear_cache();
     sherpa_engine_pool::clear_cache();
+    tensa_engine::clear_cache();
+}
+
+/// 判断字符是否为 CJK 表意文字 / 假名 / 全角标点（无空格书写，拼接时不加空格）。
+fn is_no_space_char(c: char) -> bool {
+    matches!(c as u32,
+        0x3040..=0x30FF      // 平假名 / 片假名
+        | 0x3000..=0x303F    // CJK 符号与标点（。、「」）
+        | 0x3400..=0x4DBF    // CJK 扩展 A
+        | 0x4E00..=0x9FFF    // CJK 统一表意文字
+        | 0xF900..=0xFAFF    // CJK 兼容表意文字
+        | 0xFF00..=0xFFEF    // 全角形式（，！？）
+        | 0x20000..=0x2FA1F  // 扩展 B 及以后
+    )
+}
+
+/// 句末标点（中英）：当前词以此结尾则下一段从下一个词开始。
+fn ends_sentence(word: &str) -> bool {
+    matches!(
+        word.trim_end().chars().next_back(),
+        Some('。' | '！' | '？' | '…' | '.' | '!' | '?' | ';' | '；')
+    )
+}
+
+/// 词级时间戳 → 段级 `Segment`（tensa 路径；纯函数，便于单测）。
+///
+/// 切段规则（任一满足）：① 前一词以句末标点结尾；② 相邻词静音 gap > `max_gap_s`；
+/// ③ 当前段时长 > `max_dur_s`。段文本按空格拼接，CJK 字符之间不加空格。
+/// `confidence` 恒 0.0（与 whisper / sherpa 路径一致）。
+pub fn group_words_into_segments(
+    words: &[WordTimestamp],
+    max_gap_s: f64,
+    max_dur_s: f64,
+) -> Vec<Segment> {
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut current: Option<(f32, f32, String)> = None;
+
+    for (idx, w) in words.iter().enumerate() {
+        let text = w.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let prev = idx.checked_sub(1).and_then(|i| words.get(i));
+        let break_before = match (&current, prev) {
+            (None, _) => true,
+            (Some((start, end, _)), Some(p)) => {
+                ends_sentence(&p.text)
+                    || (w.start as f64 - *end as f64) > max_gap_s
+                    || (w.end as f64 - *start as f64) > max_dur_s
+            }
+            (Some(_), None) => false,
+        };
+
+        if break_before {
+            if let Some((start, end, buf)) = current.take() {
+                segments.push(Segment {
+                    start,
+                    end,
+                    text: buf,
+                    confidence: 0.0,
+                });
+            }
+            current = Some((w.start, w.end, text.to_owned()));
+        } else if let Some((_, end, buf)) = current.as_mut() {
+            let no_space = buf.chars().last().is_some_and(is_no_space_char)
+                && text.chars().next().is_some_and(is_no_space_char);
+            if !no_space {
+                buf.push(' ');
+            }
+            buf.push_str(text);
+            *end = w.end;
+        }
+    }
+    if let Some((start, end, buf)) = current.take() {
+        segments.push(Segment {
+            start,
+            end,
+            text: buf,
+            confidence: 0.0,
+        });
+    }
+    segments
+}
+
+/// 引擎未指定语种（Auto）时按文本脚本推断：含假名 → `ja`；含 CJK 表意文字 → `zh`；其余 `None`。
+pub fn infer_language_from_text(text: &str) -> Option<&'static str> {
+    let mut has_ideograph = false;
+    for c in text.chars() {
+        match c as u32 {
+            0x3040..=0x30FF => return Some("ja"),
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F => {
+                has_ideograph = true
+            }
+            _ => {}
+        }
+    }
+    has_ideograph.then_some("zh")
 }
 
 /// 把 transcribe-rs [`transcribe_rs::TranscriptionResult`] 映射为 HTTP `TranscriptionResponse`，
@@ -87,6 +195,8 @@ pub fn map_transcription_result(
         duration: None,
         processing_time: 0.0,
         metadata: None,
+        words: None,
+        mode: None,
     }
 }
 
@@ -110,5 +220,86 @@ pub fn map_sherpa_recognition_result(
         duration: None,
         processing_time: 0.0,
         metadata: None,
+        words: None,
+        mode: None,
+    }
+}
+
+#[cfg(test)]
+mod tensa_mapping_tests {
+    use super::*;
+
+    fn word(start: f32, end: f32, text: &str) -> WordTimestamp {
+        WordTimestamp {
+            start,
+            end,
+            text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn groups_english_words_into_sentence_segments() {
+        let words = [
+            word(0.0, 0.3, "Hello"),
+            word(0.3, 0.6, "world."),
+            word(0.6, 0.9, "This"),
+            word(0.9, 1.2, "is"),
+            word(1.2, 1.5, "fine"),
+        ];
+        let segs = group_words_into_segments(&words, 0.8, 30.0);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].text, "Hello world.");
+        assert_eq!((segs[0].start, segs[0].end), (0.0, 0.6));
+        assert_eq!(segs[1].text, "This is fine");
+        assert_eq!(segs[1].start, 0.6);
+    }
+
+    #[test]
+    fn breaks_on_silence_gap() {
+        let words = [word(0.0, 0.5, "a"), word(3.0, 3.5, "b")];
+        let segs = group_words_into_segments(&words, 0.8, 30.0);
+        assert_eq!(segs.len(), 2);
+    }
+
+    #[test]
+    fn cjk_words_are_joined_without_spaces() {
+        let words = [
+            word(0.0, 0.2, "你"),
+            word(0.2, 0.4, "好"),
+            word(0.4, 0.6, "，"),
+            word(0.6, 0.8, "世"),
+            word(0.8, 1.0, "界"),
+        ];
+        let segs = group_words_into_segments(&words, 0.8, 30.0);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].text, "你好，世界");
+    }
+
+    #[test]
+    fn splits_when_segment_exceeds_max_duration() {
+        let words: Vec<WordTimestamp> = (0..10)
+            .map(|i| word(i as f32, i as f32 + 0.5, "w"))
+            .collect();
+        let segs = group_words_into_segments(&words, 100.0, 3.0);
+        assert!(
+            segs.len() >= 3,
+            "expected forced splits, got {}",
+            segs.len()
+        );
+        assert!(segs.iter().all(|s| (s.end - s.start) as f64 <= 3.5));
+    }
+
+    #[test]
+    fn empty_input_yields_no_segments() {
+        assert!(group_words_into_segments(&[], 0.8, 30.0).is_empty());
+    }
+
+    #[test]
+    fn infers_language_from_script() {
+        assert_eq!(infer_language_from_text("こんにちは世界"), Some("ja"));
+        assert_eq!(infer_language_from_text("你好，世界"), Some("zh"));
+        assert_eq!(infer_language_from_text("hello 世界"), Some("zh"));
+        assert_eq!(infer_language_from_text("hello world"), None);
+        assert_eq!(infer_language_from_text(""), None);
     }
 }

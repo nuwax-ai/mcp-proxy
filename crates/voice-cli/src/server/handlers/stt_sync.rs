@@ -12,9 +12,10 @@ use super::*;
     description = "上传音频文件进行同步转录处理，立即返回结果",
     request_body(
         content = String,
-        description = "multipart/form-data：file(音频) + 可选 model/language/initial_prompt/engine。\
-                       engine=whisper|sensevoice|fireredasr2|funasrnano|qwen3asr 覆盖后端（A/B 对比）；\
-                       sensevoice/fireredasr2/funasrnano/qwen3asr 仅批量、原生简体中文",
+    description = "multipart/form-data：file(音频) + 可选 model/language/initial_prompt/engine/mode。\
+                       engine=whisper|sensevoice|fireredasr2|funasrnano|qwen3asr|tensa 覆盖后端（A/B 对比）；\
+                       sensevoice/fireredasr2/funasrnano/qwen3asr 仅批量、原生简体中文；\
+                       tensa=Cohere Transcribe 2（GPU，词级时间戳 words[]，mode=clean|verbatim）",
         content_type = "multipart/form-data"
     ),
     responses(
@@ -71,6 +72,7 @@ pub async fn transcribe_handler(
     // 后端引擎：请求字段优先（A/B 对比用），回退 config.whisper.engine.backend
     let engine_cfg = &state.config.whisper.engine;
     let backend = request.engine.unwrap_or(engine_cfg.backend);
+    let request_mode = request.mode;
     let tr_pool_size = engine_cfg.pool_size; // transcribe-rs dyn 池大小（sherpa 走 load_params.pool_size）
     let output_script = engine_cfg.output_script;
 
@@ -187,6 +189,10 @@ pub async fn transcribe_handler(
                 load_params,
             }
         }
+        // tensa GPU 引擎（Cohere Transcribe 2）：走独立 tensa 池（专用线程 actor）
+        crate::models::config::SttBackend::Tensa => {
+            crate::stt::tensa_invocation_from_config(&state.config)?
+        }
     };
 
     // STT 参数：请求字段优先，回退到 config.whisper.engine 默认（P1 透传）
@@ -196,6 +202,9 @@ pub async fn transcribe_handler(
     let opt_initial_prompt = request
         .initial_prompt
         .or_else(|| engine_cfg.default_initial_prompt.clone());
+    // tensa per-request 参数（语言同上；模式：请求 mode= 覆盖 config 默认）
+    let tensa_opts =
+        crate::stt::tensa_request_options(&state.config, opt_language.clone(), request_mode);
 
     // 同步推理走 spawn_blocking（两库引擎都是同步阻塞 C 调用，不能阻塞 tokio reactor）。
     // 闭包按 SttInvocation 分两条路径，共享 to_whisper_samples，统一返回已 map 的 TranscriptionResponse。
@@ -239,6 +248,19 @@ pub async fn transcribe_handler(
                         result.text = crate::stt::sherpa_punc::add_punct(&result.text);
                     }
                     Ok(crate::stt::map_sherpa_recognition_result(result, output_script))
+                }
+                crate::stt::SttInvocation::Tensa {
+                    model_id,
+                    load_params,
+                } => {
+                    // 独立 tensa 池：Cohere Transcribe 2（专用线程 actor；词级时间戳 → 段聚合）
+                    crate::stt::run_tensa_invocation(
+                        &load_params,
+                        &model_id,
+                        &samples,
+                        &tensa_opts,
+                        output_script,
+                    )
                 }
             }
         },

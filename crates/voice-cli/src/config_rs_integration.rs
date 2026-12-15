@@ -96,6 +96,19 @@ impl ConfigRsLoader {
         // 5. 应用文档约定的扁平 VOICE_CLI_* 变量（env 注入）
         config.apply_env_overrides(env)?;
 
+        // 5.5 tensa 自动回退（仅 GPU 构建编译）：平台默认选中 tensa 但模型未就绪 → 回退 CPU 引擎，
+        //     保证“换成 tensa bundle 但还没下载模型”的升级不中断服务。显式配置 backend 不回退（validate / 请求期报错）。
+        #[cfg(tensa_available)]
+        {
+            let stt_explicit = Self::key_set_explicitly(
+                config_path,
+                env,
+                "whisper.engine.backend",
+                "VOICE_CLI_WHISPER__ENGINE__BACKEND",
+            );
+            Self::tensa_auto_fallback(&mut config, stt_explicit);
+        }
+
         // 6. Apply CLI overrides (highest priority)
         Self::apply_cli_overrides(&mut config, cli_overrides);
 
@@ -108,6 +121,55 @@ impl ConfigRsLoader {
         config.validate()?;
 
         Ok(config)
+    }
+
+    /// 某个配置键是否被用户**显式**设置（配置文件或环境变量任一处）。
+    ///
+    /// 只加载文件源单独查询，避免把“内置默认值”（GPU 构建默认 `backend: tensa`）误判为显式。
+    #[cfg(tensa_available)]
+    fn key_set_explicitly(
+        config_path: Option<&PathBuf>,
+        env: &dyn crate::models::config::EnvProvider,
+        key: &str,
+        env_key: &str,
+    ) -> bool {
+        if env.get(env_key).is_some_and(|v| !v.trim().is_empty()) {
+            return true;
+        }
+        let Some(path) = config_path else {
+            return false;
+        };
+        if !path.exists() {
+            return false;
+        }
+        config::Config::builder()
+            .add_source(File::from(path.clone()))
+            .build()
+            .ok()
+            .and_then(|c| c.get_string(key).ok())
+            .is_some()
+    }
+
+    /// 平台默认选中 tensa 但模型目录未就绪时回退到 CPU 引擎（warn 一条可操作的提示）。
+    #[cfg(tensa_available)]
+    fn tensa_auto_fallback(config: &mut Config, stt_explicit: bool) {
+        use crate::models::config::SttBackend;
+        if config.whisper.engine.backend == SttBackend::Tensa && !stt_explicit {
+            let dir = config
+                .whisper
+                .engine
+                .tensa
+                .resolve_model_dir(&config.whisper.models_dir);
+            if !dir.join("config.json").is_file() {
+                tracing::warn!(
+                    model_dir = %dir.display(),
+                    "tensa STT 模型未就绪且 backend 未显式配置：已自动回退 whisper。\
+                     下载 CohereLabs/cohere-transcribe-2.0-nano 的 HF snapshot 到该目录后重启即可启用\
+                    （国内可设 HF_ENDPOINT=https://hf-mirror.com）"
+                );
+                config.whisper.engine.backend = SttBackend::Whisper;
+            }
+        }
     }
 
     /// Apply CLI argument overrides to configuration

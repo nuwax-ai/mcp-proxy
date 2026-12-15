@@ -13,9 +13,13 @@ pub(super) struct TranscriptionRequest {
     pub(super) language: Option<String>,
     /// 初始提示，给模型领域上下文（提升专有词 / 风格准确率）
     pub(super) initial_prompt: Option<String>,
-    /// STT 后端覆盖：`whisper` / `sensevoice`（仅同步 /transcribe 生效，用于 A/B 对比；
+    /// STT 后端覆盖：`whisper` / `sensevoice` / `fireredasr2` / `funasrnano` / `qwen3asr` / `tensa`
+    /// （仅同步 /transcribe 生效，用于 A/B 对比；
     /// `None` = 用 config.whisper.engine.backend）。异步任务忽略此字段（config-only）。
     pub(super) engine: Option<crate::models::config::SttBackend>,
+    /// tensa 转写模式覆盖：`clean`（去口水词）/ `verbatim`（逐字）。仅 `engine=tensa` 生效；
+    /// `None` = 用 config.whisper.engine.tensa.mode（默认 clean）
+    pub(super) mode: Option<crate::models::config::TensaTranscriptMode>,
 }
 
 /// URL转录请求数据
@@ -42,6 +46,7 @@ pub(super) async fn extract_transcription_request_streaming(
     let mut language: Option<String> = None;
     let mut initial_prompt: Option<String> = None;
     let mut engine: Option<crate::models::config::SttBackend> = None;
+    let mut mode: Option<crate::models::config::TensaTranscriptMode> = None;
     let mut audio_data_temp_file: Option<PathBuf> = None;
 
     // 收集所有字段信息
@@ -142,9 +147,24 @@ pub(super) async fn extract_transcription_request_streaming(
                     "fireredasr2" => crate::models::config::SttBackend::FireRedAsr2,
                     "funasrnano" => crate::models::config::SttBackend::FunAsrNano,
                     "qwen3asr" => crate::models::config::SttBackend::Qwen3Asr,
+                    "tensa" => crate::models::config::SttBackend::Tensa,
                     other => {
                         return Err(VoiceCliError::MultipartError(format!(
-                            "未知 engine 参数: {other}（支持 whisper / sensevoice / fireredasr2 / funasrnano / qwen3asr）"
+                            "未知 engine 参数: {other}（支持 whisper / sensevoice / fireredasr2 / funasrnano / qwen3asr / tensa）"
+                        )));
+                    }
+                });
+            }
+            "mode" => {
+                let v = field.text().await.map_err(|e| {
+                    VoiceCliError::MultipartError(format!("解析 mode 参数失败: {}", e))
+                })?;
+                mode = Some(match v.trim().to_ascii_lowercase().as_str() {
+                    "clean" => crate::models::config::TensaTranscriptMode::Clean,
+                    "verbatim" => crate::models::config::TensaTranscriptMode::Verbatim,
+                    other => {
+                        return Err(VoiceCliError::MultipartError(format!(
+                            "未知 mode 参数: {other}（支持 clean / verbatim；仅 engine=tensa 生效）"
                         )));
                     }
                 });
@@ -244,6 +264,7 @@ pub(super) async fn extract_transcription_request_streaming(
         language,
         initial_prompt,
         engine,
+        mode,
     };
 
     Ok((final_file_path, request))

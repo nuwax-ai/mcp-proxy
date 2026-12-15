@@ -295,6 +295,9 @@ async fn transcription_step(
                 load_params,
             }
         }
+        // tensa GPU 引擎（Cohere Transcribe 2）：走独立 tensa 池（专用线程 actor）。
+        // 异步任务 config-only：模式用 config 默认（task schema 不加 mode 字段）。
+        crate::models::config::SttBackend::Tensa => crate::stt::tensa_invocation_from_config(cfg)?,
     };
 
     // 同步推理走 spawn_blocking（两库引擎都是同步阻塞 C 调用，不能阻塞 tokio reactor）。
@@ -304,6 +307,7 @@ async fn transcription_step(
     // STT 参数（config 默认已在提交时合并进 task.language/initial_prompt）
     let opt_language = task.language.clone();
     let opt_initial_prompt = task.initial_prompt.clone();
+    let tensa_opts = crate::stt::tensa_request_options(cfg, opt_language.clone(), None);
     let mut response = tokio::task::spawn_blocking(
         move || -> std::result::Result<crate::models::request::TranscriptionResponse, crate::stt::SttError>
     {
@@ -342,6 +346,19 @@ async fn transcription_step(
                         result.text = crate::stt::sherpa_punc::add_punct(&result.text);
                     }
                     Ok(crate::stt::map_sherpa_recognition_result(result, output_script))
+                }
+                crate::stt::SttInvocation::Tensa {
+                    model_id,
+                    load_params,
+                } => {
+                    // 独立 tensa 池：Cohere Transcribe 2（专用线程 actor；词级时间戳 → 段聚合）
+                    crate::stt::run_tensa_invocation(
+                        &load_params,
+                        &model_id,
+                        &samples,
+                        &tensa_opts,
+                        output_script,
+                    )
                 }
             }
         },

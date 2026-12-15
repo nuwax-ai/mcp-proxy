@@ -140,6 +140,28 @@ pub async fn handle_server_run(config: &Config) -> crate::Result<()> {
         crate::tts::init_reference_profiles(&config.tts.engine.zipvoice.voices)?;
     }
 
+    // 预热 tensa ASR（仅 `cfg(tensa_available)` + backend=tensa + tensa.preload=true）：
+    // listen 前把模型加载到 GPU，首个请求不再承受秒级冷启动；失败只 warn（不阻塞服务）。
+    #[cfg(tensa_available)]
+    if config.whisper.engine.tensa.preload
+        && matches!(
+            config.whisper.engine.backend,
+            crate::models::config::SttBackend::Tensa
+        )
+    {
+        let cfg = config.clone();
+        let started = std::time::Instant::now();
+        info!("🚀 预热 tensa ASR 引擎（listen 前）...");
+        match tokio::task::spawn_blocking(move || crate::stt::tensa_engine::preload(&cfg)).await {
+            Ok(Ok(())) => info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "✅ tensa ASR 预热完成（首个请求将命中缓存）"
+            ),
+            Ok(Err(e)) => warn!("⚠️ tensa ASR 预热失败（不阻塞，首次请求将报错）: {e}"),
+            Err(e) => warn!("tensa ASR 预热 join 失败: {e}"),
+        }
+    }
+
     let config_arc = Arc::new(config.clone());
     let app_state = handlers::AppState::new(config_arc.clone()).await?;
     let mut app = routes::create_routes_with_state(app_state.clone()).await?;

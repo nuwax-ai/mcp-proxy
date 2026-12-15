@@ -8,3 +8,11 @@
 
 #[cfg(tensa_available)]
 pub mod gpu;
+
+/// 当前构建是否带 tensa GPU 后端（`--features tensa` + macOS，或 `--features tensa-cuda`）。
+///
+/// 非 GPU 构建返回 `false`：config 选 `backend: tensa` 时 `Config::validate()` 据此 fail-fast。
+#[must_use]
+pub const fn is_available() -> bool {
+    cfg!(tensa_available)
+}
