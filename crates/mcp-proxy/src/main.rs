@@ -3,7 +3,7 @@
 // 注意：这会影响所有 Windows 平台的运行，独立运行时也不会有控制台输出
 // 日志会写入文件（默认 ./logs/），可以通过日志文件查看运行状态
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use backtrace::Backtrace;
 use clap::Parser;
 use log::{error, info, warn};
@@ -11,7 +11,7 @@ use mcp_stdio_proxy::{
     AppConfig, AppState, Cli, get_proxy_manager, get_router, init_locale_from_env,
     init_tracer_provider, log_service_info, run_cli, start_schedule_task,
 };
-use run_code_rmcp::warm_up_all_envs;
+use run_code_rmcp::{sandbox, warm_up_all_envs};
 use tokio::net::TcpListener;
 use tokio::signal;
 use tracing_appender::rolling::{Builder, Rotation};
@@ -21,14 +21,23 @@ use tracing_subscriber::{EnvFilter, Layer as _};
 
 fn main() -> Result<()> {
     // 单线程最早入口：拦截内部 --landlock-exec 自执行模式（零 unsafe，不启动 Tokio）
-    run_code_rmcp::sandbox::try_handle_landlock_exec_from_args()?;
-    run_code_rmcp::sandbox::mark_self_exec_supported();
+    sandbox::try_handle_landlock_exec_from_args()?;
+    sandbox::mark_self_exec_supported();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("初始化 Tokio 运行时失败")?;
     runtime.block_on(async_main())
+}
+
+/// 进程级 TLS 加密提供方，固定为 ring。
+///
+/// rustls 0.23.48 起把 ring 提供方标为弃用（不支持后量子算法）。换成 aws-lc-rs 会改变对外 TLS
+/// 握手行为，是要单独决定的变更；真要换时只改这一处，测试也经由这里取提供方。
+#[allow(deprecated)]
+fn tls_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 async fn async_main() -> Result<()> {
@@ -49,10 +58,11 @@ async fn async_main() -> Result<()> {
         eprintln!("❌ PANIC{}: {}", location, msg);
     }));
 
-    // 初始化 Rustls CryptoProvider（必须在任何使用 TLS 的代码之前）
-    rustls::crypto::ring::default_provider()
+    // 初始化 Rustls CryptoProvider（必须在任何使用 TLS 的代码之前）。
+    // 进程级提供方只能装一次：装不上说明此前已有代码装过，属于启动期确定的不一致，直接失败。
+    tls_crypto_provider()
         .install_default()
-        .expect("安装 rustls CryptoProvider 失败（进程级一次性初始化，失败不可恢复）");
+        .map_err(|_| anyhow!("安装 rustls CryptoProvider 失败：进程级 CryptoProvider 已被占用"))?;
 
     // 解析命令行参数
     let cli = Cli::parse();
@@ -154,7 +164,8 @@ async fn run_server_mode() -> Result<()> {
     // see: https://github.com/tokio-rs/tracing/issues/2778
     console_filter = console_filter
         .add_directive(static_directive("rmcp=warn"))
-        .add_directive(static_directive("run_code_rmcp=warn"));
+        .add_directive(static_directive("run_code_rmcp=warn"))
+        .add_directive(static_directive(STARTUP_CHECK_LOG_DIRECTIVE));
 
     // 使用 tracing-subscriber 初始化日志记录器
     let console_layer = tracing_subscriber::fmt::layer()
@@ -177,7 +188,8 @@ async fn run_server_mode() -> Result<()> {
     // 修复 rmcp 库的 span clone panic 问题（同样应用于文件日志）
     log_filter = log_filter
         .add_directive(static_directive("rmcp=warn"))
-        .add_directive(static_directive("run_code_rmcp=warn"));
+        .add_directive(static_directive("run_code_rmcp=warn"))
+        .add_directive(static_directive(STARTUP_CHECK_LOG_DIRECTIVE));
 
     // 配置文件日志层：使用 compact 格式，避免显示完整的 span 嵌套链，减少日志膨胀
     let file_layer = tracing_subscriber::fmt::layer()
@@ -229,6 +241,12 @@ async fn run_server_mode() -> Result<()> {
         tracing::info!("  - MCP_PROXY_LOG_LEVEL override detected: {}", level);
     }
     tracing::info!("========================================");
+
+    // Landlock 启动实测：降级/不支持内核的告警写进本进程日志。
+    // 之前降级告警只打在执行脚本的子进程 stderr 上，父进程只在 DEBUG 级记录，线上 RUST_LOG=info 看不到。
+    tokio::spawn(async {
+        sandbox::startup_check::log_startup_status().await;
+    });
 
     // 监听地址
     let addr = format!("0.0.0.0:{server_port}");
@@ -330,6 +348,9 @@ async fn run_server_mode() -> Result<()> {
     Ok(())
 }
 
+/// Landlock 启动实测的行要在 `run_code_rmcp=warn` 之上以 INFO/更高级别透出（console 与文件日志同用）
+const STARTUP_CHECK_LOG_DIRECTIVE: &str = "run_code_rmcp::sandbox::startup_check=info";
+
 /// 静态 tracing directive（启动期一次性解析；文案拼错属于程序 bug，fail fast）。
 fn static_directive(s: &str) -> tracing_subscriber::filter::Directive {
     s.parse()
@@ -358,11 +379,13 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
+    use super::tls_crypto_provider;
+
     #[test]
     fn test_crypto_provider_install() {
         // 测试 CryptoProvider 可以正常安装（或已被安装）
         // 注意：CryptoProvider 全局只能安装一次，多次安装会返回错误
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = tls_crypto_provider().install_default();
         // 无论首次安装还是已安装，只要能获取到默认 provider 即表示成功
         let provider = rustls::crypto::CryptoProvider::get_default();
         assert!(provider.is_some(), "CryptoProvider should be available");
@@ -371,7 +394,7 @@ mod tests {
     #[test]
     fn test_crypto_provider_get_default() {
         // 首先确保 CryptoProvider 已安装（忽略已安装的错误）
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = tls_crypto_provider().install_default();
 
         // 测试可以正常获取默认 CryptoProvider
         let provider = rustls::crypto::CryptoProvider::get_default();

@@ -127,11 +127,7 @@ pub async fn is_streamable_http_with_headers(
     }
 
     // Check 4: 406 Not Acceptable might indicate Streamable HTTP expecting specific headers
-    if status == reqwest::StatusCode::NOT_ACCEPTABLE {
-        return true;
-    }
-
-    false
+    status == reqwest::StatusCode::NOT_ACCEPTABLE
 }
 
 #[cfg(test)]

@@ -134,6 +134,78 @@ async fn warm_up_python_env(custom_deps: Option<Vec<String>>) -> Result<()> {
     Ok(())
 }
 
+/// 默认 npm 包列表
+const DEFAULT_NPM_PACKAGES: &[&str] = &[
+    "lodash",
+    "axios",
+    "moment",
+    "uuid",
+    "express",
+    "react",
+    "react-dom",
+    "typescript",
+    "jest",
+    "webpack",
+];
+
+/// 默认 JSR 包列表：每一项都必须是 jsr.io 上真实存在的导出路径。
+/// `@std/testing` 没有 `.` 导出、`@std/encoding/json` 不是有效导出，曾让预热固定失败 2 项。
+const DEFAULT_JSR_PACKAGES: &[&str] = &[
+    "@std/testing/bdd",
+    "@std/http",
+    "@std/path",
+    "@std/fs",
+    "@std/encoding",
+];
+
+/// 默认 Node.js 内置模块列表（由 Deno 运行时直接提供，无需下载缓存）
+const DEFAULT_NODE_MODULES: &[&str] = &[
+    "crypto", "buffer", "fs", "path", "http", "https", "url", "util", "stream", "events",
+];
+
+/// WARN 里保留的失败原因最大字符数
+const MAX_REASON_CHARS: usize = 300;
+
+/// 从 `deno cache` 的输出里挑一行最像失败原因的文本（stderr 的 `error:` 行优先）
+fn cache_failure_reason(stderr: &str, stdout: &str) -> String {
+    let pick = |text: &str| -> Option<String> {
+        let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let first = lines.clone().next();
+        let found = lines.find(|line| line.starts_with("error:")).or(first);
+        found.map(|line| line.chars().take(MAX_REASON_CHARS).collect())
+    };
+    pick(stderr)
+        .or_else(|| pick(stdout))
+        .unwrap_or_else(|| "无输出".to_string())
+}
+
+/// 用 `deno cache --reload` 预热一个模块规格；失败时 WARN 带上退出码与 deno 给出的原因
+async fn cache_deno_specifier(kind: &str, label: &str, specifier: &str) {
+    let mut cmd = Command::new("deno");
+    cmd.args(["cache", "--reload", specifier])
+        .env("NO_COLOR", "1")
+        .kill_on_drop(true);
+
+    match CommandExecutor::with_timeout(cmd.output(), 600).await {
+        Ok(Ok(output)) => {
+            if output.status.success() {
+                return;
+            }
+            let status = match output.status.code() {
+                Some(code) => format!("退出码 {code}"),
+                None => "被信号终止".to_string(),
+            };
+            let reason = cache_failure_reason(
+                &String::from_utf8_lossy(&output.stderr),
+                &String::from_utf8_lossy(&output.stdout),
+            );
+            warn!("缓存{kind} {label} 失败（{status}）: {reason}");
+        }
+        Ok(Err(e)) => warn!("命令执行失败: {e} - {kind}: {label}"),
+        Err(e) => warn!("执行超时或系统错误: {e} - {kind}: {label}"),
+    }
+}
+
 /// 预热JavaScript/TypeScript环境，缓存常用模块
 async fn warm_up_js_env(
     custom_npm_packages: Option<Vec<String>>,
@@ -142,72 +214,51 @@ async fn warm_up_js_env(
 ) -> Result<()> {
     info!("开始预热JavaScript/TypeScript环境...");
 
-    // 默认npm包列表
-    let default_npm_packages = [
-        "lodash",
-        "axios",
-        "moment",
-        "uuid",
-        "express",
-        "react",
-        "react-dom",
-        "typescript",
-        "jest",
-        "webpack",
-    ];
-
-    // 默认JSR包列表
-    let default_jsr_packages = [
-        "@std/testing",
-        "@std/http",
-        "@std/path",
-        "@std/fs",
-        "@std/encoding/json",
-    ];
-
-    // 默认Node.js内置模块列表
-    let default_node_modules = [
-        "crypto", "buffer", "fs", "path", "http", "https", "url", "util", "stream", "events",
-    ];
-
     // 使用自定义npm包或默认包
-    let npm_packages = if let Some(packages) = custom_npm_packages {
+    let npm_packages: Vec<String> = if let Some(packages) = custom_npm_packages {
         info!("使用自定义npm包列表");
         packages
     } else {
         info!("使用默认npm包列表");
-        default_npm_packages
+        DEFAULT_NPM_PACKAGES
             .iter()
             .map(|&s| s.to_string())
             .collect()
     };
 
     // 使用自定义JSR包或默认包
-    let jsr_packages = if let Some(packages) = custom_jsr_packages {
+    let jsr_packages: Vec<String> = if let Some(packages) = custom_jsr_packages {
         info!("使用自定义JSR包列表");
         packages
     } else {
         info!("使用默认JSR包列表");
-        default_jsr_packages
+        DEFAULT_JSR_PACKAGES
             .iter()
             .map(|&s| s.to_string())
             .collect()
     };
 
     // 使用自定义Node.js模块或默认模块
-    let node_modules = if let Some(modules) = custom_node_modules {
+    let node_modules: Vec<String> = if let Some(modules) = custom_node_modules {
         info!("使用自定义Node.js模块列表");
         modules
     } else {
         info!("使用默认Node.js模块列表");
-        default_node_modules
+        DEFAULT_NODE_MODULES
             .iter()
             .map(|&s| s.to_string())
             .collect()
     };
 
+    // Node.js 内置模块由 Deno 运行时直接提供，无需也无法下载缓存
+    // （`deno cache --reload node:<模块>` 必报 `Module not found "file:///.../node:<模块>"`）
+    info!(
+        "Node.js 内置模块由 Deno 运行时提供，无需下载缓存，跳过预热: {}",
+        node_modules.join(", ")
+    );
+
     // 计算总任务数
-    let total_tasks = npm_packages.len() + jsr_packages.len() + node_modules.len();
+    let total_tasks = npm_packages.len() + jsr_packages.len();
     info!("总共需要预热 {total_tasks} 个JavaScript/TypeScript模块");
 
     let mut completed_tasks = 0;
@@ -217,26 +268,7 @@ async fn warm_up_js_env(
         completed_tasks += 1;
         let progress = (completed_tasks as f32 / total_tasks as f32 * 100.0) as u32;
         info!("预热进度: {progress}% - 正在缓存npm包: {pkg}");
-
-        let mut cmd = Command::new("deno");
-        cmd.args(["cache", "--reload", &format!("npm:{pkg}")])
-            .kill_on_drop(true);
-
-        match CommandExecutor::with_timeout(cmd.status(), 600).await {
-            Ok(Ok(status)) => {
-                if !status.success() {
-                    warn!("缓存npm包 {pkg} 失败");
-                }
-            }
-            Ok(Err(e)) => {
-                warn!("命令执行失败: {e} - 包: {pkg}");
-                continue;
-            }
-            Err(e) => {
-                warn!("执行超时或系统错误: {e} - 包: {pkg}");
-                continue;
-            }
-        }
+        cache_deno_specifier("npm包", pkg, &format!("npm:{pkg}")).await;
     }
 
     // 预热JSR包
@@ -244,53 +276,7 @@ async fn warm_up_js_env(
         completed_tasks += 1;
         let progress = (completed_tasks as f32 / total_tasks as f32 * 100.0) as u32;
         info!("预热进度: {progress}% - 正在缓存JSR包: {pkg}");
-
-        let mut cmd = Command::new("deno");
-        cmd.args(["cache", "--reload", &format!("jsr:{pkg}")])
-            .kill_on_drop(true);
-
-        match CommandExecutor::with_timeout(cmd.status(), 600).await {
-            Ok(Ok(status)) => {
-                if !status.success() {
-                    warn!("缓存JSR包 {pkg} 失败");
-                }
-            }
-            Ok(Err(e)) => {
-                warn!("命令执行失败: {e} - 包: {pkg}");
-                continue;
-            }
-            Err(e) => {
-                warn!("执行超时或系统错误: {e} - 包: {pkg}");
-                continue;
-            }
-        }
-    }
-
-    // 预热Node.js内置模块
-    for module in node_modules.iter() {
-        completed_tasks += 1;
-        let progress = (completed_tasks as f32 / total_tasks as f32 * 100.0) as u32;
-        info!("预热进度: {progress}% - 正在缓存Node.js模块: {module}");
-
-        let mut cmd = Command::new("deno");
-        cmd.args(["cache", "--reload", &format!("node:{module}")])
-            .kill_on_drop(true);
-
-        match CommandExecutor::with_timeout(cmd.status(), 600).await {
-            Ok(Ok(status)) => {
-                if !status.success() {
-                    warn!("缓存Node.js模块 {module} 失败");
-                }
-            }
-            Ok(Err(e)) => {
-                warn!("命令执行失败: {e} - 模块: {module}");
-                continue;
-            }
-            Err(e) => {
-                warn!("执行超时或系统错误: {e} - 包: {module}");
-                continue;
-            }
-        }
+        cache_deno_specifier("JSR包", pkg, &format!("jsr:{pkg}")).await;
     }
 
     info!("JavaScript/TypeScript环境预热完成 (100%)");
@@ -340,6 +326,67 @@ pub async fn warm_up_all_envs(
 mod tests {
     use super::*;
 
+    #[test]
+    fn cache_failure_reason_prefers_deno_error_line() {
+        let stderr = "Download https://jsr.io/@std/testing/meta.json\n\
+                      error: Unknown export '.' for '@std/testing@1.0.21'.\n  Package exports:\n";
+        assert_eq!(
+            cache_failure_reason(stderr, ""),
+            "error: Unknown export '.' for '@std/testing@1.0.21'."
+        );
+        // 没有 error: 行时退到第一行非空输出
+        assert_eq!(
+            cache_failure_reason("\n  boom happens \n", ""),
+            "boom happens"
+        );
+        assert_eq!(cache_failure_reason("", "stdout says no"), "stdout says no");
+        assert_eq!(cache_failure_reason("  \n", ""), "无输出");
+    }
+
+    #[test]
+    fn default_jsr_packages_replaced_rootless_specifiers() {
+        // 只做形状守卫：真正是否可预热由下面的 ignored 实测兜底
+        assert!(!DEFAULT_JSR_PACKAGES.contains(&"@std/testing"));
+        assert!(!DEFAULT_JSR_PACKAGES.contains(&"@std/encoding/json"));
+        assert!(DEFAULT_JSR_PACKAGES.contains(&"@std/testing/bdd"));
+        assert!(DEFAULT_JSR_PACKAGES.contains(&"@std/encoding"));
+        for spec in DEFAULT_JSR_PACKAGES
+            .iter()
+            .chain(DEFAULT_NPM_PACKAGES.iter())
+        {
+            assert!(
+                !spec.trim().is_empty() && !spec.contains(char::is_whitespace),
+                "{spec}"
+            );
+        }
+    }
+
+    /// 真跑默认清单的 `deno cache --reload`（需要网络与本地 deno，故默认 ignore）
+    #[tokio::test]
+    #[ignore = "需要网络与本地 deno；手动运行: cargo nextest run -p run_code_rmcp --run-ignored only js_warm_up_defaults"]
+    async fn js_warm_up_defaults_all_succeed() {
+        let specs = DEFAULT_NPM_PACKAGES
+            .iter()
+            .map(|p| format!("npm:{p}"))
+            .chain(DEFAULT_JSR_PACKAGES.iter().map(|p| format!("jsr:{p}")));
+        for spec in specs {
+            let output = Command::new("deno")
+                .args(["cache", "--reload", &spec])
+                .env("NO_COLOR", "1")
+                .output()
+                .await
+                .unwrap_or_else(|e| panic!("无法执行 deno cache {spec}: {e}"));
+            assert!(
+                output.status.success(),
+                "预热 {spec} 失败: {}",
+                cache_failure_reason(
+                    &String::from_utf8_lossy(&output.stderr),
+                    &String::from_utf8_lossy(&output.stdout)
+                )
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_warm_up_python_env() {
         // 测试默认依赖
@@ -357,7 +404,7 @@ mod tests {
 
         // 测试自定义依赖
         let custom_npm = vec!["lodash".to_string(), "axios".to_string()];
-        let custom_jsr = vec!["@std/testing".to_string()];
+        let custom_jsr = vec!["@std/testing/bdd".to_string()];
         let custom_node = vec!["crypto".to_string(), "buffer".to_string()];
         warm_up_js_env(Some(custom_npm), Some(custom_jsr), Some(custom_node))
             .await

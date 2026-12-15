@@ -5,7 +5,10 @@
 //! 1. 父进程通过 `<self> --landlock-exec --mode <auto|enforce> [--ro ...] [--rw ...] -- <cmd> [args...]` 拉起子进程；
 //! 2. 子进程在 `main()` 最早阶段（Tokio 启动前）拦截 `--landlock-exec`，加载 Landlock 规则后调用安全的 `CommandExt::exec()` 原地替换成目标程序（如 `uv`）；
 //! 3. `exec()` 保持原 PID/PGID 不变，父进程 `process_group(0)` + 超时组杀语义完全保留；
-//! 4. 在不支持 Landlock 的内核（如麒麟 V10 Linux 4.19）上，`auto` 模式打印告警并优雅降级，`enforce` 模式快速失败。
+//! 4. 在不支持 Landlock 的内核（如麒麟 V10 Linux 4.19）上，`auto` 模式打印告警并优雅降级，`enforce` 模式快速失败；
+//! 5. 服务启动时再跑一次 `<self> --landlock-probe` 实测规则能否生效，让降级在服务日志里可见（见 `startup_check`）。
+
+pub mod startup_check;
 
 use anyhow::{Context, Result, anyhow, bail};
 use log::{debug, warn};
@@ -162,6 +165,15 @@ pub fn is_self_exec_supported() -> bool {
     SELF_EXEC_SUPPORTED.load(Ordering::Relaxed)
 }
 
+/// 给定模式下 Python 脚本是否套 Landlock：`off` 从不套；`auto` 只在 Linux 上套，别的平台直接执行
+pub(crate) fn wraps_with_landlock(mode: SandboxMode) -> bool {
+    match mode {
+        SandboxMode::Off => false,
+        SandboxMode::Enforce => true,
+        SandboxMode::Auto => cfg!(target_os = "linux"),
+    }
+}
+
 /// 解析可用的 Landlock helper 二进制路径
 pub fn resolve_helper_binary() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var(SANDBOX_HELPER_BIN_ENV) {
@@ -285,9 +297,14 @@ impl LandlockSpec {
 /// 进程最早入口钩子（必须在 Tokio 运行时启动之前调用，确保单线程）。
 ///
 /// 若当前进程由 `--landlock-exec` 启动：应用 Landlock 后 `exec` 目标命令（成功则永不返回）；
-/// 若非 `--landlock-exec` 启动：返回 `Ok(())` 交回正常主流程。
+/// 若由 `--landlock-probe` 启动：实测 Landlock 生效程度后以退出码结束；
+/// 其余情况：返回 `Ok(())` 交回正常主流程。
 pub fn try_handle_landlock_exec_from_args() -> Result<()> {
-    let Some(spec) = LandlockSpec::parse_argv(std::env::args_os())? else {
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    if startup_check::is_probe_invocation(&argv) {
+        std::process::exit(startup_check::run_probe());
+    }
+    let Some(spec) = LandlockSpec::parse_argv(argv)? else {
         return Ok(());
     };
     apply_landlock_and_exec(&spec)
@@ -393,13 +410,7 @@ pub fn build_sandboxed_python_command(
 ) -> Result<Command> {
     let mode = SandboxMode::from_env()?;
 
-    let should_wrap = match mode {
-        SandboxMode::Off => false,
-        SandboxMode::Enforce => true,
-        SandboxMode::Auto => cfg!(target_os = "linux"),
-    };
-
-    if !should_wrap {
+    if !wraps_with_landlock(mode) {
         let mut cmd = Command::new(python_program);
         cmd.args(&python_args).current_dir(workdir);
         apply_sanitized_env(&mut cmd, workdir);
@@ -506,15 +517,48 @@ pub(crate) fn resolve_program_in_path(program: &str) -> Option<PathBuf> {
     None
 }
 
+/// Landlock 规则在当前进程上的生效程度
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enforcement {
+    /// 请求限制的文件系统访问全部受限
+    FullyEnforced,
+    /// 内核的 Landlock 版本较低，只有一部分访问受限（截断、跨目录重命名/链接这类操作不受限）
+    PartiallyEnforced,
+    /// 完全没有生效
+    NotEnforced,
+}
+
 fn apply_landlock_and_exec(spec: &LandlockSpec) -> Result<()> {
-    apply_platform_landlock(spec)?;
+    check_enforcement(spec, restrict_self(spec)?)?;
     exec_target_command(spec)
 }
 
+/// 规则没完全生效时按模式处置：`enforce` 只在完全未生效时拒绝；`auto` 告警后照常执行；`off` 本来就不限制。
+///
+/// 部分生效在两种模式下都放行：低版本内核上能限制的部分仍然有效。
+fn check_enforcement(spec: &LandlockSpec, enforcement: Enforcement) -> Result<()> {
+    match (spec.mode, enforcement) {
+        (SandboxMode::Off, _) => Ok(()),
+        (_, Enforcement::FullyEnforced | Enforcement::PartiallyEnforced) => Ok(()),
+        (SandboxMode::Auto, Enforcement::NotEnforced) => {
+            eprintln!(
+                "[mcp-proxy sandbox] WARN: 当前内核不支持 Landlock (NotEnforced)，按 auto 模式降级执行"
+            );
+            Ok(())
+        }
+        (SandboxMode::Enforce, Enforcement::NotEnforced) => bail!(
+            "MCP_SANDBOX_MODE=enforce，但当前 Linux 内核不支持 Landlock (NotEnforced)，拒绝执行不可信脚本"
+        ),
+    }
+}
+
+/// 在当前进程上施加 Landlock 规则并返回生效程度；`off` 模式不施加任何限制。
+///
+/// 内核只允许线程组里唯一的那个线程调用，所以必须在多线程运行时启动之前执行。
 #[cfg(target_os = "linux")]
-fn apply_platform_landlock(spec: &LandlockSpec) -> Result<()> {
+fn restrict_self(spec: &LandlockSpec) -> Result<Enforcement> {
     if spec.mode == SandboxMode::Off {
-        return Ok(());
+        return Ok(Enforcement::NotEnforced);
     }
 
     use landlock::{
@@ -573,30 +617,20 @@ fn apply_platform_landlock(spec: &LandlockSpec) -> Result<()> {
         .restrict_self()
         .context("调用 Landlock restrict_self 失败")?;
 
-    match status.ruleset {
-        RulesetStatus::FullyEnforced | RulesetStatus::PartiallyEnforced => Ok(()),
-        RulesetStatus::NotEnforced => match spec.mode {
-            SandboxMode::Enforce => bail!(
-                "MCP_SANDBOX_MODE=enforce，但当前 Linux 内核不支持 Landlock (NotEnforced)，拒绝执行不可信脚本"
-            ),
-            SandboxMode::Auto => {
-                eprintln!(
-                    "[mcp-proxy sandbox] WARN: 当前 Linux 内核不支持 Landlock (NotEnforced)，按 auto 模式降级执行"
-                );
-                Ok(())
-            }
-            SandboxMode::Off => Ok(()),
-        },
-    }
+    Ok(match status.ruleset {
+        RulesetStatus::FullyEnforced => Enforcement::FullyEnforced,
+        RulesetStatus::PartiallyEnforced => Enforcement::PartiallyEnforced,
+        RulesetStatus::NotEnforced => Enforcement::NotEnforced,
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn apply_platform_landlock(spec: &LandlockSpec) -> Result<()> {
+fn restrict_self(spec: &LandlockSpec) -> Result<Enforcement> {
     match spec.mode {
         SandboxMode::Enforce => bail!(
             "MCP_SANDBOX_MODE=enforce 仅在支持 Landlock 的 Linux 平台生效，当前非 Linux 平台拒绝执行"
         ),
-        SandboxMode::Auto | SandboxMode::Off => Ok(()),
+        SandboxMode::Auto | SandboxMode::Off => Ok(Enforcement::NotEnforced),
     }
 }
 
@@ -686,6 +720,47 @@ mod tests {
             OsString::from("uv"),
         ];
         assert!(LandlockSpec::parse_argv(bad_flag).is_err());
+    }
+
+    #[test]
+    fn off_mode_never_rejects_and_partial_enforcement_is_accepted_in_both_modes() {
+        let spec = |mode| LandlockSpec {
+            mode,
+            ro_paths: Vec::new(),
+            rw_paths: Vec::new(),
+            program: OsString::new(),
+            args: Vec::new(),
+        };
+
+        for enforcement in [
+            Enforcement::FullyEnforced,
+            Enforcement::PartiallyEnforced,
+            Enforcement::NotEnforced,
+        ] {
+            assert!(check_enforcement(&spec(SandboxMode::Off), enforcement).is_ok());
+        }
+        for mode in [SandboxMode::Auto, SandboxMode::Enforce] {
+            assert!(check_enforcement(&spec(mode), Enforcement::FullyEnforced).is_ok());
+            assert!(check_enforcement(&spec(mode), Enforcement::PartiallyEnforced).is_ok());
+        }
+
+        let err = check_enforcement(&spec(SandboxMode::Enforce), Enforcement::NotEnforced)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("MCP_SANDBOX_MODE=enforce"), "{err}");
+        assert!(err.contains("Landlock"), "{err}");
+
+        assert!(check_enforcement(&spec(SandboxMode::Auto), Enforcement::NotEnforced).is_ok());
+    }
+
+    #[test]
+    fn only_enforce_and_linux_auto_wrap_with_landlock() {
+        assert!(!wraps_with_landlock(SandboxMode::Off));
+        assert!(wraps_with_landlock(SandboxMode::Enforce));
+        assert_eq!(
+            wraps_with_landlock(SandboxMode::Auto),
+            cfg!(target_os = "linux")
+        );
     }
 
     #[test]

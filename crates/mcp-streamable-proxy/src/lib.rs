@@ -48,12 +48,12 @@ pub use backend_client::{
     BackendNotificationBridge, NotifyTarget, ProgressRouteGuard, UpstreamPeerRegistry,
     UpstreamPeerSlot, backend_lifecycle,
 };
-pub use rmcp::ClientServiceExt;
 pub use backend_connector::{
     BackendConnector, BackendIsolation, StdioBackendConnector, UrlBackendConnector,
 };
 pub use mcp_common::McpServiceConfig;
 pub use proxy_handler::{BackendRunningService, ProxyHandler, ToolFilter};
+pub use rmcp::ClientServiceExt;
 pub use server::{run_stream_server, run_stream_server_from_config};
 pub use session_manager::ProxyAwareSessionManager;
 
