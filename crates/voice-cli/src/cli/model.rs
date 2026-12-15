@@ -9,7 +9,11 @@ pub async fn handle_model_download(config: &Config, model_name: &str) -> crate::
     // tensa 模型（`tensa-cohere` / `tensa-voxcpm` / `tensa-indextts`）：HF snapshot → {models_dir}/tensa/<dir>
     if let Some(m) = crate::services::tensa_model_service::find_manifest(model_name) {
         let target = crate::services::tensa_model_service::target_dir(config, m);
-        if crate::services::tensa_model_service::is_complete(&target, m) {
+        // indextts 还带 48 kHz enhancer（独立仓库、落在 HF hub cache）；主模型已齐但缺 enhancer 时
+        // 不能直接 early-return，否则老用户重跑下载命令永远补不上它。
+        let hifi_ready = m.id != crate::services::tensa_model_service::TENSA_INDEXTTS.id
+            || crate::services::tensa_model_service::is_indextts_hifi_present();
+        if crate::services::tensa_model_service::is_complete(&target, m) && hifi_ready {
             info!(
                 "Model '{}' already exists at {}",
                 model_name,
@@ -119,12 +123,22 @@ pub async fn handle_model_list(config: &Config) -> crate::Result<()> {
         } else {
             "○ Not Downloaded"
         };
+        let hifi = if m.id == crate::services::tensa_model_service::TENSA_INDEXTTS.id {
+            if crate::services::tensa_model_service::is_indextts_hifi_present() {
+                ", 48k enhancer ✓"
+            } else {
+                ", 48k enhancer ○"
+            }
+        } else {
+            ""
+        };
         println!(
-            "  {} {} ({}, {}) -> {}",
+            "  {} {} ({}, {}{}) -> {}",
             status,
             m.id,
             m.kind,
             m.size_hint,
+            hifi,
             target.display()
         );
     }

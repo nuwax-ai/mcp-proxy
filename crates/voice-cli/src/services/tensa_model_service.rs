@@ -77,6 +77,116 @@ pub const TENSA_INDEXTTS: TensaModelManifest = TensaModelManifest {
     size_hint: "~4.6 GB",
 };
 
+/// IndexTTS 48 kHz hi-fi 输出的 enhancer（tensa 0.1.0 钉死：独立仓库 + 固定 revision + BLAKE3）。
+///
+/// 引擎 `resolve_hifi_weights()` 只认 HF hub cache 的固定 layout（不看 voice-cli 的 models_dir），
+/// 因此这里按同样的 root 优先级下载：`HF_HUB_CACHE` > `HF_HOME/hub` > `~/.cache/huggingface/hub`。
+/// 仅 `sample_rate: 48000` 才需要；22.05 kHz 默认路径不依赖它。
+pub const INDEXTTS_HIFI_REPO: &str = "AEmotionStudio/lavasr-models";
+pub const INDEXTTS_HIFI_REVISION: &str = "291b7810dcd42e111b114fcc6cf07d0d021b9bea";
+pub const INDEXTTS_HIFI_FILE: &str = "enhancer_v2/model.safetensors";
+
+/// 与 index-tts-rs-core `candidate_hf_hub_roots()` 相同的优先级：第一个 root 即引擎会优先命中的 root。
+fn hifi_hub_root() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("HF_HUB_CACHE")
+        && !v.trim().is_empty()
+    {
+        return Some(PathBuf::from(v));
+    }
+    if let Ok(v) = std::env::var("HF_HOME")
+        && !v.trim().is_empty()
+    {
+        return Some(PathBuf::from(v).join("hub"));
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| {
+            PathBuf::from(h)
+                .join(".cache")
+                .join("huggingface")
+                .join("hub")
+        })
+}
+
+/// enhancer 在给定 hub root 下的固定 snapshot 路径（与引擎的 `resolve_hifi_weights` layout 一致）。
+fn hifi_path_in_root(root: &Path) -> PathBuf {
+    root.join(format!("models--{}", INDEXTTS_HIFI_REPO.replace('/', "--")))
+        .join("snapshots")
+        .join(INDEXTTS_HIFI_REVISION)
+        .join(INDEXTTS_HIFI_FILE)
+}
+
+/// 当前环境下 48 kHz enhancer 是否已就绪（供 `model list` / 下载 early-exit 判定）。
+#[must_use]
+pub fn is_indextts_hifi_present() -> bool {
+    hifi_hub_root().is_some_and(|root| {
+        let p = hifi_path_in_root(&root);
+        p.is_file() && p.metadata().is_ok_and(|md| md.len() > 0)
+    })
+}
+
+/// 下载 IndexTTS 48 kHz enhancer 到引擎能读到的 HF cache 位置（支持 `.part` 续传）。
+async fn ensure_indextts_hifi(
+    client: &reqwest::Client,
+    endpoint: &str,
+    report: &mut DownloadReport,
+) -> Result<(), VoiceCliError> {
+    let root = hifi_hub_root().ok_or_else(|| {
+        VoiceCliError::Model(
+            "IndexTTS 48 kHz enhancer 需要 HF hub cache 路径：请设置 HF_HUB_CACHE 或 HF_HOME             （或确保 HOME 存在，默认用 ~/.cache/huggingface/hub）"
+                .to_owned(),
+        )
+    })?;
+    let dest = hifi_path_in_root(&root);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| VoiceCliError::Model(format!("create {}: {e}", parent.display())))?;
+    }
+    let tree_url = format!(
+        "{}/api/models/{}/tree/{}?recursive=true",
+        endpoint, INDEXTTS_HIFI_REPO, INDEXTTS_HIFI_REVISION
+    );
+    let entries: Vec<TreeEntry> = client
+        .get(&tree_url)
+        .send()
+        .await
+        .map_err(|e| {
+            VoiceCliError::Model(format!(
+                "list enhancer files failed: GET {tree_url}: {e}（HF 不可达？可设 HF_ENDPOINT/https_proxy）"
+            ))
+        })?
+        .error_for_status()
+        .map_err(|e| VoiceCliError::Model(format!("list enhancer files failed: GET {tree_url}: {e}")))?
+        .json()
+        .await
+        .map_err(|e| VoiceCliError::Model(format!("parse enhancer tree from {tree_url}: {e}")))?;
+    let entry = entries
+        .iter()
+        .find(|e| e.path == INDEXTTS_HIFI_FILE)
+        .ok_or_else(|| {
+            VoiceCliError::Model(format!(
+                "{}@{} 的文件树里没有 {}（上游改版？）",
+                INDEXTTS_HIFI_REPO, INDEXTTS_HIFI_REVISION, INDEXTTS_HIFI_FILE
+            ))
+        })?;
+    let expected = entry.size;
+    if dest.is_file() && expected.is_some_and(|n| dest.metadata().is_ok_and(|md| md.len() == n)) {
+        report.skipped_files += 1;
+        info!("IndexTTS 48 kHz enhancer already at {}", dest.display());
+        return Ok(());
+    }
+    let url = format!(
+        "{}/{}/resolve/{}/{}",
+        endpoint, INDEXTTS_HIFI_REPO, INDEXTTS_HIFI_REVISION, INDEXTTS_HIFI_FILE
+    );
+    let bytes = download_file(client, &url, &dest, expected).await?;
+    report.downloaded_files += 1;
+    report.downloaded_bytes += bytes;
+    info!("IndexTTS 48 kHz enhancer ready at {}", dest.display());
+    Ok(())
+}
+
 /// 全部可下载的 tensa 模型
 pub const TENSA_MODELS: &[TensaModelManifest] = &[TENSA_COHERE, TENSA_VOXCPM, TENSA_INDEXTTS];
 
@@ -271,6 +381,18 @@ pub async fn download(
         )));
     }
 
+    // IndexTTS：48 kHz hi-fi 的 enhancer 在独立仓库、引擎只认 HF hub cache 的固定 layout → 一并拉取
+    if m.id == TENSA_INDEXTTS.id {
+        ensure_indextts_hifi(&client, &endpoint, &mut report)
+            .await
+            .map_err(|e| {
+                VoiceCliError::Model(format!(
+                    "IndexTTS 48 kHz enhancer: {e}（22.05 kHz 主模型已就绪；重跑 \
+                     `voice-cli model download tensa-indextts` 将续传）"
+                ))
+            })?;
+    }
+
     info!(
         "tensa model {} ready at {} ({} files downloaded, {} skipped, {:.1} MB)",
         m.id,
@@ -422,6 +544,21 @@ mod tests {
             target_dir(&cfg, &TENSA_INDEXTTS),
             PathBuf::from("/custom/indextts")
         );
+    }
+
+    #[test]
+    fn hifi_path_matches_index_tts_hf_cache_layout() {
+        // 引擎 resolve_hifi_weights() 拼的路径：<hub>/models--AEmotionStudio--lavasr-models/
+        // snapshots/<rev>/enhancer_v2/model.safetensors。我们下载到同一路径，引擎才能读到。
+        let p = hifi_path_in_root(Path::new("/hub"));
+        assert_eq!(
+            p,
+            PathBuf::from(
+                "/hub/models--AEmotionStudio--lavasr-models/snapshots/291b7810dcd42e111b114fcc6cf07d0d021b9bea/enhancer_v2/model.safetensors"
+            )
+        );
+        assert_eq!(INDEXTTS_HIFI_REPO, "AEmotionStudio/lavasr-models");
+        assert_eq!(INDEXTTS_HIFI_FILE, "enhancer_v2/model.safetensors");
     }
 
     #[test]

@@ -120,9 +120,10 @@ device="NVIDIA GeForce RTX 3090"`，tensa 集成脚本 16/16 通过；同二进�
 
 **TTS**（Cohere STT 往返可懂度）：VoxCPM2 4bit/8bit 中英文、instruct、speed、克隆、continuation
 **往返 0 错**；IndexTTS 克隆 + 4 种情感均 0 错，情感对时长/响度影响明显。48 kHz hi-fi 需额外
-`AEmotionStudio/lavasr-models` enhancer（57 MB，置于 `HF_HOME/hub/models--AEmotionStudio--lavasr-models/
-snapshots/291b7810dcd42e111b114fcc6cf07d0d021b9bea/enhancer_v2/`），当前 `model download tensa-indextts`
-不含该文件。
+`AEmotionStudio/lavasr-models` enhancer（57 MB）：`model download tensa-indextts` 会自动一并拉到引擎
+读取的 HF hub cache 固定 revision 路径（`HF_HUB_CACHE` → `HF_HOME/hub` → `~/.cache/huggingface/hub`）；
+`model list` 会显示 `48k enhancer ✓/○`。已下过主模型但缺 enhancer 时，重跑 `model download tensa-indextts`
+会补拉。
 
 ## 7. 已知差异
 
