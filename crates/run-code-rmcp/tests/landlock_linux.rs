@@ -142,3 +142,43 @@ def handler(args):
         "子进程 cat 也必须被 Landlock 拦截。\n{combined}"
     );
 }
+
+#[test]
+fn linux_landlock_probe_reports_enforcement_via_exit_code() {
+    let bin = env!("CARGO_BIN_EXE_run_code_rmcp");
+
+    let output = Command::new(bin)
+        .args(["--landlock-probe", "--mode", "auto"])
+        .output()
+        .expect("执行 --landlock-probe 失败");
+
+    let code = output.status.code();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        matches!(code, Some(0 | 10 | 11)),
+        "实测退出码应为 0/10/11（完全/部分生效/未生效），实际 {code:?}，stderr={stderr}"
+    );
+    assert!(stderr.is_empty(), "实测成功时不应输出 stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn linux_startup_probe_library_maps_real_kernel_state() {
+    use run_code_rmcp::sandbox::SandboxMode;
+    use run_code_rmcp::sandbox::startup_check::{ProbeOutcome, probe};
+
+    let bin = env!("CARGO_BIN_EXE_run_code_rmcp");
+    let result = probe(Path::new(bin), SandboxMode::Auto).await;
+    assert!(
+        matches!(
+            result.outcome,
+            ProbeOutcome::FullyEnforced
+                | ProbeOutcome::PartiallyEnforced
+                | ProbeOutcome::NotEnforced
+        ),
+        "auto 实测应给出内核状态: {result:?}"
+    );
+    assert!(
+        result.detail.is_empty(),
+        "成功实测不应带失败细节: {result:?}"
+    );
+}

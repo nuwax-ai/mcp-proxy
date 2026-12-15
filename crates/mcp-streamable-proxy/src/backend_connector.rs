@@ -25,7 +25,9 @@ use process_wrap::tokio::ProcessGroup;
 #[cfg(windows)]
 use process_wrap::tokio::{CreationFlags, JobObject};
 
-use crate::backend_client::{BackendNotificationBridge, UpstreamPeerRegistry, UpstreamPeerSlot, backend_lifecycle};
+use crate::backend_client::{
+    BackendNotificationBridge, UpstreamPeerRegistry, UpstreamPeerSlot, backend_lifecycle,
+};
 use crate::proxy_handler::BackendRunningService;
 
 /// How upstream sessions share (or isolate) backend MCP connections.
