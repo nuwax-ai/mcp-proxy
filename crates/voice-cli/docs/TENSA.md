@@ -93,9 +93,24 @@ tts:
 
 首次请求含模型加载（Cohere 冷启动 ~8 s / VoxCPM ~8 s，视磁盘而定）；`preload: true` 可提前加载。
 
-## 6. 已知差异
+## 6. 效果验证（官方测试集）
+
+**STT**（Cohere 官方 28 条 FLEURS，14 语言×2，CUDA 实测）：
+- 与官方 `outputs` **27/28 逐字一致**（仅 1 条日语 5 处编辑差异）；clean 模式对人工 reference 的
+  micro 编辑错误率 **6.99%**；RTF **0.023（≈43× 实时）**
+- `mode=verbatim` 输出与官方 verbatim 一致；词级时间戳 28/28 有值
+- ⚠️ 自动语种识别只在 zh/ja 下回填 `language`（按脚本启发式）；其它语言建议显式传 `language`
+
+**TTS**（Cohere STT 往返可懂度）：VoxCPM2 4bit/8bit 中英文、instruct、speed、克隆、continuation
+**往返 0 错**；IndexTTS 克隆 + 4 种情感均 0 错，情感对时长/响度影响明显。48 kHz hi-fi 需额外
+`AEmotionStudio/lavasr-models` enhancer（57 MB，置于 `HF_HOME/hub/models--AEmotionStudio--lavasr-models/
+snapshots/291b7810dcd42e111b114fcc6cf07d0d021b9bea/enhancer_v2/`），当前 `model download tensa-indextts`
+不含该文件。
+
+## 7. 已知差异
 
 - STT 语言：Cohere 14 种（ar de el en es fr it ja ko nl pl pt vi zh），非 whisper 的 ~100 种；不支持的语种返回 400。
 - `segments[].text` 由词级 token 聚合，不含标点（`text` 字段含）；`words[]` 原样透出。
 - 显存：Cohere ~1.5 GiB、VoxCPM ~3.5 GiB、IndexTTS ~3.6 GiB 常驻（懒加载后不释放）；`pool_size` 慎调。
+- Windows：无 tensa 后端（Metal/CUDA only）；Windows 构建默认 whisper/kokoro，配置 `backend: tensa` 启动即报错。
 - 流式 STT 是"周期重解码 + LA2"，首字延迟特性与 whisper 不同；`decode_interval_sec` 可调。

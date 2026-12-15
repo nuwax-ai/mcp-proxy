@@ -22,7 +22,7 @@ async fn main() {
     let cli_overrides = match ConfigRsLoader::generate_cli_overrides_from_args(&cli) {
         Ok(overrides) => overrides,
         Err(e) => {
-            error!("Failed to generate CLI overrides: {}", e);
+            eprintln!("❌ Failed to generate CLI overrides: {e}");
             std::process::exit(1);
         }
     };
@@ -45,7 +45,8 @@ async fn main() {
             ) {
                 Ok(config) => config,
                 Err(e) => {
-                    error!("Failed to load server configuration: {}", e);
+                    // logging 尚未初始化：直接写 stderr，否则配置错误（如 tensa 后端未编译进当前构建）会静默退出
+                    eprintln!("❌ Failed to load server configuration: {e:#}");
                     std::process::exit(1);
                 }
             }
@@ -57,7 +58,7 @@ async fn main() {
             match ConfigRsLoader::load(Some(&config_path), &cli_overrides, None) {
                 Ok(config) => config,
                 Err(e) => {
-                    error!("Failed to load configuration: {}", e);
+                    eprintln!("❌ Failed to load configuration: {e:#}");
                     std::process::exit(1);
                 }
             }
