@@ -15,6 +15,7 @@ pub mod pool;
 pub mod server;
 pub mod services;
 pub mod stt;
+pub mod tensa;
 pub mod tts;
 pub mod utils;
 

@@ -94,6 +94,14 @@ pub async fn handle_server_run(config: &Config) -> crate::Result<()> {
     crate::utils::init_logging(config)?;
     info!("Logging initialized successfully");
 
+    // tensa GPU 后端（仅 `cfg(tensa_available)` 构建编译本段）：启动期打开共享设备上下文，
+    // 尽早暴露 GPU 不可用问题（驱动 / 工具链）。失败只 warn 不阻塞——后续按 config 选定的
+    // backend 在请求时再报错或自动回退 sherpa。
+    #[cfg(tensa_available)]
+    if let Err(e) = crate::tensa::gpu::backend() {
+        warn!("{e}（配置的 tensa 后端将不可用）");
+    }
+
     // 配置 STT 全局 GPU 加速（幂等；macOS=metal/CoreML，Linux=cpu 或 --features cuda/vulkan）。
     // 设备由 config.whisper.engine.device 决定（默认 "auto"=平台 GPU）。
     crate::stt::accel::init_global_accel(&config.whisper.engine.device);

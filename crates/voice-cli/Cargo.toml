@@ -135,6 +135,38 @@ features = ["shared"]
 workspace = true
 features = ["shared"]
 
+# ---------------------------------------------------------------------------
+# tensa GPU 后端：STT = Cohere Transcribe 2（cohere-transcribe），TTS = VoxCPM2（voxcpm-rs-core）
+# / IndexTTS-2.5（index-tts-rs-core），共用 `tensa` 的 GPU 设备上下文。
+# 全部 optional + default-features=false（关掉各引擎 crate 的 HF 下载能力，模型目录由本服务管理），
+# 默认构建完全不编译 tensa（CPU / x86_64 Docker / Windows 产物不变）。
+# 平台判定在 build.rs 统一产出 `cfg(tensa_available)`；见 spec/TENSA_BACKEND_PLAN.md。
+#
+# 依赖来源：fork soddygo/tensa（crates.io 上 tensa-core/metal/cuda 仅 0.0.1 占位，
+# voxcpm-rs-core 0.3.0 / index-tts-rs-core 0.6.2 落后于仓库）。
+# TODO(P4): 合并前切回 git + tag ——
+#   { git = "https://github.com/soddygo/tensa.git", tag = "v0.1.0-nuwax.1", optional = true, default-features = false }
+# 当前相对 path 仅供本地开发（fork 与本仓库并列于 git_workspace/）。
+[dependencies.tensa]
+path = "../../../fork-tensa/crates/tensa"
+optional = true
+default-features = false
+
+[dependencies.cohere-transcribe]
+path = "../../../fork-tensa/models/cohere-asr/crates/engine"
+optional = true
+default-features = false
+
+[dependencies.voxcpm-rs-core]
+path = "../../../fork-tensa/models/voxcpm/crates/core"
+optional = true
+default-features = false
+
+[dependencies.index-tts-rs-core]
+path = "../../../fork-tensa/models/index-tts/crates/core"
+optional = true
+default-features = false
+
 # 繁→简中文转换（STT 后处理，纯 Rust ferrous-opencc）
 [dependencies.ferrous-opencc]
 workspace = true
@@ -169,3 +201,17 @@ vulkan = ["transcribe-rs/whisper-vulkan"]
 # 历史：SenseVoice 早期走 transcribe-rs `onnx`(ort) 通道，需 `--features sensevoice`（Mac CPU）
 # / `sensevoice-coreml` / `sensevoice-cuda`，实测迁移至 sherpa 通道后已废弃删除
 # （见 spec/SENSEVOICE_SHERPA_INTEGRATION_PLAN.md）。
+# tensa GPU 后端（依赖见上方 [dependencies] tensa 段注释）：
+# - macOS：`--features tensa`（Metal；编译需 Xcode 的 `xcrun metal`，CLT 不带——
+#   xcode-select 指向 CLT 时用 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer）
+# - Linux + NVIDIA（SM80+）：`--features tensa-cuda`（CUDA via NVRTC，编译期无需 CUDA SDK；
+#   运行时需驱动自带 libnvrtc.so）
+# 非 macOS 单独 `--features tensa` 没有 GPU 后端，build.rs 直接报错提示改用 tensa-cuda。
+tensa = ["dep:tensa", "dep:cohere-transcribe", "dep:voxcpm-rs-core", "dep:index-tts-rs-core"]
+tensa-cuda = [
+    "tensa",
+    "tensa/cuda",
+    "cohere-transcribe/cuda",
+    "voxcpm-rs-core/cuda",
+    "index-tts-rs-core/cuda",
+]
