@@ -187,28 +187,6 @@ impl TensaAsrActor {
         &self.precision
     }
 
-    /// 异步转写（tokio 上下文用，如 WS 流式）。
-    #[allow(dead_code)] // P3 流式 WS（TensaDecoder）接入时使用
-    pub async fn transcribe(
-        &self,
-        samples: Vec<f32>,
-        opts: TranscribeOptions,
-    ) -> Result<TranscribeResult, SttError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(AsrCmd::Transcribe {
-                samples,
-                opts,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| SttError::InferFailed("tensa ASR worker thread stopped".into()))?;
-        reply_rx
-            .await
-            .map_err(|_| SttError::InferFailed("tensa ASR worker dropped reply".into()))?
-            .map_err(SttError::InferFailed)
-    }
-
     /// 同步转写（`spawn_blocking` 内用；批量路径）。
     pub fn transcribe_blocking(
         &self,

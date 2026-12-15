@@ -58,7 +58,7 @@ pub const TENSA_VOXCPM: TensaModelManifest = TensaModelManifest {
     dir: crate::models::config::DEFAULT_TENSA_VOXCPM_DIR,
     kind: "TTS",
     required: &["config.json", "tokenizer.json", "model.safetensors"],
-    size_hint: "~1.1 GB",
+    size_hint: "~3.2 GB",
 };
 
 /// IndexTTS-2.5（TTS）
@@ -68,14 +68,13 @@ pub const TENSA_INDEXTTS: TensaModelManifest = TensaModelManifest {
     dir: crate::models::config::DEFAULT_TENSA_INDEXTTS_DIR,
     kind: "TTS",
     required: &[
-        "config/default.yaml",
         "gpt_int8.safetensors",
         "cfm_estimator.safetensors",
         "spk_proj.npz",
         "raw/semantic_codec.safetensors",
         "raw/bigvgan.safetensors",
     ],
-    size_hint: "~3.5 GB",
+    size_hint: "~4.6 GB",
 };
 
 /// 全部可下载的 tensa 模型

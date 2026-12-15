@@ -26,9 +26,9 @@ case "$TARGET:$VENDOR_KEY" in
     ;;
 esac
 
-# voice-cli 额外 cargo features（空格分隔；默认空 = CPU bundle）。例：
-#   VOICE_CLI_FEATURES=tensa       → macOS Metal tensa bundle（见 pack-voice-cli-tensa.sh）
-#   VOICE_CLI_FEATURES=tensa-cuda  → Linux NVIDIA tensa bundle
+# voice-cli 额外 cargo features（默认空 = CPU bundle；darwin-arm64 默认 tensa）。
+#   darwin-arm64 默认 VOICE_CLI_FEATURES=tensa → macOS Metal tensa（方案 A：内嵌二进制直接带 tensa）
+#   Linux GPU 档（CUDA bundle）不由本脚本产出：按 MAINTAINER 配方用 --features cuda,tensa-cuda 构建
 # macOS 内嵌二进制默认带 tensa（Metal）：GPU 构建默认后端即 tensa，模型未就绪时加载期自动回退
 # whisper/kokoro，故对无模型用户行为与 CPU 二进制一致（方案 A：不新增档位）。
 if [[ "$VENDOR_KEY" == darwin-arm64 ]]; then

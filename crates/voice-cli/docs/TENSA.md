@@ -22,15 +22,23 @@ voice-cli 在 **Apple Metal / NVIDIA CUDA** 上可把 STT 与 TTS 的推理后�
 
 Linux/Windows 上单独 `--features tensa` 没有 GPU 后端，`build.rs` 直接报错提示改用 `tensa-cuda`。
 
-发布打包：`scripts/ci/pack-voice-cli-tensa.sh <darwin-arm64|linux-x64> [VERSION]`（自动构建 + 打包 +
-`.meta.json`）；CI 切片构建脚本支持 `VOICE_CLI_FEATURES=tensa|tensa-cuda`。
+发布打包：macOS 用 `scripts/ci/pack-voice-cli-tensa.sh [VERSION]`（自动构建 + 打包 + `.meta.json`）；
+Linux GPU 档（`voiceCliCuda`）按方案 A 用 `--features cuda,tensa-cuda` 构建走现有 cuda 打包流程（见
+`crates/deploy-installer/doc/MAINTAINER.md`），不单独出包。CI 切片构建脚本支持 `VOICE_CLI_FEATURES` 透传
+（darwin-arm64 默认 `tensa`）。
+
+依赖与工具链注意：
+- tensa workspace 要求 **Rust ≥ 1.100**（本仓库默认构建仍是 1.94 即可；开 feature 的构建请用新稳定版工具链）。
+- 四个 tensa 依赖以 `git + tag v0.1.0-nuwax.1`（fork `soddygo/tensa`）引入。**即使不开 feature，Cargo 仍会解析并拉取该
+  git 依赖**（写入 `Cargo.lock`），CPU 构建首次需要能访问 GitHub 或已 vendor；离线/vendor 环境需把该 git 源一并预置。
+- `--features tensa-cuda` 只启用 tensa CUDA；想同时让 whisper 走 CUDA 需再加 `cuda`（即 `--features cuda,tensa-cuda`，GPU 档 bundle 用此组合）。
 
 ## 2. 模型
 
 ```bash
 voice-cli model download tensa-cohere     # STT：CohereLabs/cohere-transcribe-2.0-nano   ~0.9 GB
-voice-cli model download tensa-voxcpm     # TTS：mlx-community/VoxCPM2-8bit              ~1.1 GB
-voice-cli model download tensa-indextts   # TTS：yunfengwang/IndexTTS-2.5-mlx            ~3.5 GB
+voice-cli model download tensa-voxcpm     # TTS：mlx-community/VoxCPM2-8bit              ~3.2 GB
+voice-cli model download tensa-indextts   # TTS：yunfengwang/IndexTTS-2.5-mlx            ~4.6 GB
 voice-cli model list                      # 显示三档状态（✓ / ◌ 不完整 / ○ 未下载）
 ```
 
@@ -66,8 +74,9 @@ tts:
       pool_size: 1
 ```
 
-**升级保护**：配置里**没写** `backend` / `streaming.engine`（走平台默认）而 tensa 模型未就绪时，
-加载期自动回退到 whisper / kokoro 并 `warn` 提示下载命令，服务不中断；**显式**写了 `tensa` 则 fail-fast。
+**升级保护**：选中了 tensa（无论是平台默认还是**显式**配置——`server init` 生成的模板在 GPU 构建下会显式写入
+`backend: tensa`）但 tensa 模型未就绪时，加载期一律自动回退到 whisper / kokoro 并在启动日志输出醒目提示
+（可操作下载命令）；服务不中断。模型就绪时按配置生效。
 
 ## 4. HTTP 变更（全部为可选新增）
 
