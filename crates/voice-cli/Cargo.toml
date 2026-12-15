@@ -143,27 +143,30 @@ features = ["shared"]
 # 平台判定在 build.rs 统一产出 `cfg(tensa_available)`；见 spec/TENSA_BACKEND_PLAN.md。
 #
 # 依赖来源：fork soddygo/tensa（crates.io 上 tensa-core/metal/cuda 仅 0.0.1 占位，
-# voxcpm-rs-core 0.3.0 / index-tts-rs-core 0.6.2 落后于仓库）。
-# TODO(P4): 合并前切回 git + tag ——
-#   { git = "https://github.com/soddygo/tensa.git", tag = "v0.1.0-nuwax.1", optional = true, default-features = false }
-# 当前相对 path 仅供本地开发（fork 与本仓库并列于 git_workspace/）。
+# voxcpm-rs-core 0.3.0 / index-tts-rs-core 0.6.2 落后于仓库）。四个 package 指向同一 tag，
+# Cargo.lock 钉死 commit；fork 相对上游只有两处改动（download feature 可选化、缺 alignment_tokenizer
+# 时的回退与越界守卫），便于同步上游后 rebase 重新打 tag。
 [dependencies.tensa]
-path = "../../../fork-tensa/crates/tensa"
+git = "https://github.com/soddygo/tensa.git"
+tag = "v0.1.0-nuwax.1"
 optional = true
 default-features = false
 
 [dependencies.cohere-transcribe]
-path = "../../../fork-tensa/models/cohere-asr/crates/engine"
+git = "https://github.com/soddygo/tensa.git"
+tag = "v0.1.0-nuwax.1"
 optional = true
 default-features = false
 
 [dependencies.voxcpm-rs-core]
-path = "../../../fork-tensa/models/voxcpm/crates/core"
+git = "https://github.com/soddygo/tensa.git"
+tag = "v0.1.0-nuwax.1"
 optional = true
 default-features = false
 
 [dependencies.index-tts-rs-core]
-path = "../../../fork-tensa/models/index-tts/crates/core"
+git = "https://github.com/soddygo/tensa.git"
+tag = "v0.1.0-nuwax.1"
 optional = true
 default-features = false
 
