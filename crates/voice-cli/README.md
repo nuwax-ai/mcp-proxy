@@ -15,6 +15,8 @@ High-performance speech-to-text HTTP service built with Rust, leveraging Whisper
 - **Automatic Format Conversion**: Intelligent audio processing via ffmpeg-sidecar (voice-toolkit audio)
 - **Whisper Models**: Support for tiny/base/small/medium/large model series
 - **Automatic Model Management**: On-demand Whisper model download and management
+- **GPU backend via [tensa](docs/TENSA.md)** (opt-in `--features tensa` on macOS Metal / `--features tensa-cuda` on
+  NVIDIA): Cohere Transcribe 2 STT (word timestamps), VoxCPM2 / IndexTTS-2.5 TTS; same HTTP/WS API, defaults to tensa on GPU builds
 
 ### Deployment Modes
 - **🏠 Single-Node Deployment**: Quick start, suitable for small-scale usage

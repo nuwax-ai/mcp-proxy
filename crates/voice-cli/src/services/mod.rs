@@ -4,6 +4,7 @@ pub mod audio_file_manager;
 pub mod audio_format_detector;
 pub mod metadata_extractor;
 pub mod model_service;
+pub mod tensa_model_service;
 pub mod tts_apalis_manager;
 
 // 重新导出核心服务

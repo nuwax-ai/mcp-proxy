@@ -26,6 +26,23 @@ case "$TARGET:$VENDOR_KEY" in
     ;;
 esac
 
+# voice-cli 额外 cargo features（空格分隔；默认空 = CPU bundle）。例：
+#   VOICE_CLI_FEATURES=tensa       → macOS Metal tensa bundle（见 pack-voice-cli-tensa.sh）
+#   VOICE_CLI_FEATURES=tensa-cuda  → Linux NVIDIA tensa bundle
+VOICE_CLI_FEATURES="${VOICE_CLI_FEATURES:-}"
+VOICE_CLI_CARGO_ARGS=()
+if [[ -n "$VOICE_CLI_FEATURES" ]]; then
+  VOICE_CLI_CARGO_ARGS=(--features "$VOICE_CLI_FEATURES")
+fi
+# tensa（macOS）编译需 Xcode 的 `xcrun metal`：CLT 不带，xcode-select 指向 CLT 时切 DEVELOPER_DIR
+if [[ "$VENDOR_KEY" == darwin-* && " $VOICE_CLI_FEATURES " == *" tensa "* ]] \
+  && [[ -z "${DEVELOPER_DIR:-}" ]] \
+  && [[ "$(xcode-select -p 2>/dev/null)" == *CommandLineTools ]] \
+  && [[ -d /Applications/Xcode.app/Contents/Developer ]]; then
+  export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+  echo "==> DEVELOPER_DIR=$DEVELOPER_DIR (CLT has no metal compiler)"
+fi
+
 echo "==> Building deploy-installer + document-parser ($TARGET)"
 cd "$ROOT"
 cargo build --release -p deploy-installer -p document-parser --target "$TARGET"
@@ -36,12 +53,12 @@ cargo build --release -p deploy-installer -p document-parser --target "$TARGET"
 #  transcribe-rs 的 ort 已从默认依赖树移除，Windows 链接面变小）。降级路径保留为安全网。
 VOICE_CLI_BUILT=1
 if [[ "$VENDOR_KEY" == windows-* ]]; then
-  if ! cargo build --release -p voice-cli --target "$TARGET"; then
+  if ! cargo build --release -p voice-cli --target "$TARGET" "${VOICE_CLI_CARGO_ARGS[@]}"; then
     echo "WARN: voice-cli Windows build failed — shipping deploy-installer + document-parser only" >&2
     VOICE_CLI_BUILT=0
   fi
 else
-  cargo build --release -p voice-cli --target "$TARGET"
+  cargo build --release -p voice-cli --target "$TARGET" "${VOICE_CLI_CARGO_ARGS[@]}"
 fi
 
 echo "==> Copying binaries into vendor/$VENDOR_KEY"

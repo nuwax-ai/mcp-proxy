@@ -15,6 +15,7 @@
 - **自动格式转换**: 基于 ffmpeg-sidecar（voice-toolkit audio）的智能音频处理
 - **Whisper 模型**: 支持 tiny/base/small/medium/large 系列模型
 - **自动模型管理**: 按需下载和管理 Whisper 模型
+- **GPU 后端 [tensa](docs/TENSA.md)**（macOS Metal `--features tensa` / NVIDIA `--features tensa-cuda`）：Cohere Transcribe 2 STT（词级时间戳）、VoxCPM2 / IndexTTS-2.5 TTS；HTTP/WS 接口不变，GPU 构建默认启用
 
 ### 部署模式
 - **🏠 单节点部署**: 快速启动，适合小规模使用

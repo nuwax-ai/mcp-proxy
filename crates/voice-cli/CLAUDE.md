@@ -61,7 +61,15 @@ cargo build -p voice-cli
 - `GET   /api/v1/stream/tts`（WebSocket）：流式合成，客户端发 `{type:"start",text,...}`，
   服务端推 `ready` → 二进制 PCM s16le 增量帧 → `done`
 
-### Model Management
+### tensa GPU Backend (optional; macOS Metal / NVIDIA CUDA)
+> `--features tensa`（macOS，需 Xcode `xcrun metal`：`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`）
+> / `--features tensa-cuda`（Linux）。`build.rs` 产出 `cfg(tensa_available)`；GPU 构建下 STT/TTS/流式
+> 三个 backend **默认即 tensa**，模型未就绪时加载期自动回退 whisper/kokoro。代码：`src/tensa/gpu.rs`
+> （共享 GPU 上下文）、`src/stt/tensa_engine.rs`（Cohere Transcribe 2，专用线程 actor 池）、
+> `src/tts/tensa_engine.rs`（VoxCPM2 / IndexTTS-2.5，实现 `Synthesizer`）。模型：
+> `voice-cli model download tensa-cohere|tensa-voxcpm|tensa-indextts`。详见 `docs/TENSA.md`。
+
+## Model Management
 ```bash
 # List available models
 cargo run --bin voice-cli -- model list

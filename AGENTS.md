@@ -129,6 +129,13 @@ workspace root.
     Whisper (the four sherpa engines are offline/batch-only).
   - TTS engines: Kokoro and ZipVoice (sherpa-onnx, `TtsBackend` enum);
     ZipVoice supports zero-shot voice cloning (preset profiles + runtime base64).
+  - **tensa GPU backend** (optional, `--features tensa` on macOS / `--features tensa-cuda` on
+    NVIDIA; `cfg(tensa_available)` emitted by build.rs): STT = Cohere Transcribe 2
+    (`stt/tensa_engine`, dedicated-thread actor pool), TTS = VoxCPM2 / IndexTTS-2.5
+    (`tts/tensa_engine`); shared `tensa::gpu::backend()` context. Backend enums default to
+    tensa on GPU builds with load-time auto-fallback to whisper/kokoro when the model is
+    missing. Depends on the tensa fork via git/path (crates.io is stale). CPU builds are
+    untouched. See `crates/voice-cli/docs/TENSA.md`.
   - apalis + SQLite task queues (separate DBs for STT/TTS).
   - GPU: whisper via Metal/CUDA/Vulkan compile features; sherpa engines via
     per-instance `provider` string (`coreml`/`cuda`); no Vulkan for sherpa.

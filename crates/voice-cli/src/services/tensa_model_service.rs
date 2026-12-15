@@ -1,0 +1,400 @@
+//! tensa 模型下载：HF snapshot → `{whisper.models_dir}/tensa/<dir>`（TTS 模型用 `{tts.engine.models_dir}/tensa/`）。
+//!
+//! 为什么不用引擎 crate 自带的 `from_pretrained` / `tensa pull`：
+//! - 实测 `tensa pull cohere-asr --hf-endpoint hf-mirror` **漏拉小文件**（mirror 对小文件 308 到被阻断的
+//!   huggingface.co），导致引擎缺 `alignment_tokenizer/tokenizer.json` 无法加载。本下载器按**完整文件树**
+//!   拉取并校验**必备清单**，缺一即报错而不是静默成功。
+//! - 与 voice-cli 的 `models_dir` 布局对齐（`{models_dir}/tensa/<name>`），不依赖 `~/.cache/huggingface`。
+//!
+//! 网络：`HF_ENDPOINT`（默认 huggingface.co；国内 `https://hf-mirror.com`）；代理走 reqwest 默认的
+//! `HTTPS_PROXY` / `https_proxy` 环境变量（mirror 对小文件直连 HF 时必须配代理）。
+//! 支持 HTTP Range 续传（`.part` 文件）。
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use tracing::info;
+
+use crate::VoiceCliError;
+use crate::models::Config;
+
+/// 一个 tensa 模型的下载清单（静态描述）。
+#[derive(Debug, Clone, Copy)]
+pub struct TensaModelManifest {
+    /// `voice-cli model download <id>` 使用的 id
+    pub id: &'static str,
+    /// Hugging Face 仓库
+    pub repo: &'static str,
+    /// 本地目录名（位于 `{models_dir}/tensa/` 下，与 config 默认 `model_dir` 一致）
+    pub dir: &'static str,
+    /// 用途（STT / TTS）
+    pub kind: &'static str,
+    /// 加载**必备**文件（任一缺失即判定下载不完整）
+    pub required: &'static [&'static str],
+    /// 体积提示（展示用）
+    pub size_hint: &'static str,
+}
+
+/// Cohere Transcribe 2 nano（STT）
+pub const TENSA_COHERE: TensaModelManifest = TensaModelManifest {
+    id: "tensa-cohere",
+    repo: "CohereLabs/cohere-transcribe-2.0-nano",
+    dir: crate::models::config::DEFAULT_TENSA_ASR_DIR,
+    kind: "STT",
+    required: &[
+        "config.json",
+        "tokenizer.json",
+        "processor_config.json",
+        "alignment_tokenizer/tokenizer.json",
+        "model.safetensors",
+    ],
+    size_hint: "~0.9 GB",
+};
+
+/// VoxCPM2 8bit（TTS，默认）
+pub const TENSA_VOXCPM: TensaModelManifest = TensaModelManifest {
+    id: "tensa-voxcpm",
+    repo: "mlx-community/VoxCPM2-8bit",
+    dir: crate::models::config::DEFAULT_TENSA_VOXCPM_DIR,
+    kind: "TTS",
+    required: &["config.json", "tokenizer.json", "model.safetensors"],
+    size_hint: "~1.1 GB",
+};
+
+/// IndexTTS-2.5（TTS）
+pub const TENSA_INDEXTTS: TensaModelManifest = TensaModelManifest {
+    id: "tensa-indextts",
+    repo: "yunfengwang/IndexTTS-2.5-mlx",
+    dir: crate::models::config::DEFAULT_TENSA_INDEXTTS_DIR,
+    kind: "TTS",
+    required: &[
+        "config/default.yaml",
+        "gpt_int8.safetensors",
+        "cfm_estimator.safetensors",
+        "spk_proj.npz",
+        "raw/semantic_codec.safetensors",
+        "raw/bigvgan.safetensors",
+    ],
+    size_hint: "~3.5 GB",
+};
+
+/// 全部可下载的 tensa 模型
+pub const TENSA_MODELS: &[TensaModelManifest] = &[TENSA_COHERE, TENSA_VOXCPM, TENSA_INDEXTTS];
+
+/// 按 id 查清单（`tensa-cohere` / `tensa-voxcpm` / `tensa-indextts`）
+#[must_use]
+pub fn find_manifest(id: &str) -> Option<&'static TensaModelManifest> {
+    TENSA_MODELS.iter().find(|m| m.id == id)
+}
+
+/// 模型根目录：STT 在 `whisper.models_dir`，TTS 在 `tts.engine.models_dir`（与 config 默认 model_dir 一致）
+#[must_use]
+pub fn target_dir(config: &Config, m: &TensaModelManifest) -> PathBuf {
+    let models_dir = if m.kind == "TTS" {
+        &config.tts.engine.models_dir
+    } else {
+        &config.whisper.models_dir
+    };
+    Path::new(models_dir).join("tensa").join(m.dir)
+}
+
+/// 必备文件是否齐全（展示 / 回退判定用；不校验权重内容）
+#[must_use]
+pub fn is_complete(dir: &Path, m: &TensaModelManifest) -> bool {
+    m.required
+        .iter()
+        .all(|f| dir.join(f).is_file() && dir.join(f).metadata().is_ok_and(|md| md.len() > 0))
+}
+
+/// HF tree API 条目
+#[derive(Debug, Deserialize)]
+struct TreeEntry {
+    path: String,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default = "default_type")]
+    r#type: String,
+}
+
+fn default_type() -> String {
+    "file".to_owned()
+}
+
+/// 不需要下载的路径前缀 / 文件（测试音频、图片、文档）
+fn is_skipped(path: &str) -> bool {
+    path.starts_with("tests/")
+        || path.starts_with("assets/")
+        || path.starts_with('.')
+        || path == "README.md"
+        || path.ends_with(".png")
+        || path.ends_with(".jpg")
+        || path.ends_with(".md")
+}
+
+/// 下载结果统计
+#[derive(Debug, Default)]
+pub struct DownloadReport {
+    pub downloaded_files: usize,
+    pub skipped_files: usize,
+    pub downloaded_bytes: u64,
+}
+
+/// 下载一个 tensa 模型到本地目录（阻塞；CLI 在 tokio 内 await）。
+///
+/// 1. `GET {endpoint}/api/models/{repo}/tree/main?recursive=true` 取完整文件树
+/// 2. 逐文件下载（已存在且大小一致 → 跳过；`.part` 续传；`206` 追加）
+/// 3. 校验必备清单；任一缺失 → `Err`（附镜像 / 代理提示）
+pub async fn download(
+    config: &Config,
+    m: &TensaModelManifest,
+    endpoint_override: Option<&str>,
+) -> Result<(PathBuf, DownloadReport), VoiceCliError> {
+    let endpoint = endpoint_override
+        .map(str::to_owned)
+        .or_else(|| std::env::var("HF_ENDPOINT").ok())
+        .unwrap_or_else(|| "https://huggingface.co".to_owned());
+    let endpoint = endpoint.trim().trim_end_matches('/').to_owned();
+    let target = target_dir(config, m);
+    std::fs::create_dir_all(&target)
+        .map_err(|e| VoiceCliError::Model(format!("create {}: {e}", target.display())))?;
+
+    info!(
+        "Downloading tensa model {} ({}) from {}/{} -> {}",
+        m.id,
+        m.size_hint,
+        endpoint,
+        m.repo,
+        target.display()
+    );
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .user_agent("voice-cli/tensa-model")
+        .build()
+        .map_err(|e| VoiceCliError::Model(format!("build http client: {e}")))?;
+
+    // 1. 文件树
+    let tree_url = format!(
+        "{}/api/models/{}/tree/main?recursive=true",
+        endpoint, m.repo
+    );
+    let entries: Vec<TreeEntry> = client
+        .get(&tree_url)
+        .send()
+        .await
+        .map_err(|e| {
+            VoiceCliError::Model(format!(
+                "list files failed: GET {tree_url}: {e}（HF 不可达？可设 HF_ENDPOINT=https://hf-mirror.com，\
+                 或 HTTPS_PROXY 走代理）"
+            ))
+        })?
+        .error_for_status()
+        .map_err(|e| VoiceCliError::Model(format!("list files failed: GET {tree_url}: {e}")))?
+        .json()
+        .await
+        .map_err(|e| VoiceCliError::Model(format!("parse file tree from {tree_url}: {e}")))?;
+
+    let files: Vec<&TreeEntry> = entries
+        .iter()
+        .filter(|e| e.r#type != "directory" && !is_skipped(&e.path))
+        .collect();
+    info!("{} files to sync", files.len());
+
+    // 2. 逐文件
+    let mut report = DownloadReport::default();
+    for entry in &files {
+        let dest = target.join(&entry.path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| VoiceCliError::Model(format!("create {}: {e}", parent.display())))?;
+        }
+        if let Some(size) = entry.size
+            && dest.is_file()
+            && dest.metadata().is_ok_and(|md| md.len() == size)
+        {
+            report.skipped_files += 1;
+            continue;
+        }
+        let url = format!("{}/{}/resolve/main/{}", endpoint, m.repo, entry.path);
+        let bytes = download_file(&client, &url, &dest, entry.size).await?;
+        report.downloaded_files += 1;
+        report.downloaded_bytes += bytes;
+    }
+
+    // 3. 必备清单（存在且非空）
+    let missing: Vec<&str> = m
+        .required
+        .iter()
+        .copied()
+        .filter(|f| {
+            let p = target.join(f);
+            !(p.is_file() && p.metadata().is_ok_and(|md| md.len() > 0))
+        })
+        .collect();
+    if !missing.is_empty() {
+        return Err(VoiceCliError::Model(format!(
+            "tensa model {} incomplete, missing: {}（若经 hf-mirror 下载：mirror 对小文件 308 到 huggingface.co，\
+             请配置 HTTPS_PROXY 代理或直连后重试；已下载的文件会自动跳过）",
+            m.id,
+            missing.join(", ")
+        )));
+    }
+
+    info!(
+        "tensa model {} ready at {} ({} files downloaded, {} skipped, {:.1} MB)",
+        m.id,
+        target.display(),
+        report.downloaded_files,
+        report.skipped_files,
+        report.downloaded_bytes as f64 / 1e6
+    );
+    Ok((target, report))
+}
+
+/// 单文件下载（支持 `.part` 续传；`expected` 为 tree 给出的大小，用于校验）。
+async fn download_file(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    expected: Option<u64>,
+) -> Result<u64, VoiceCliError> {
+    let part = dest.with_extension("part");
+    if dest.is_file() && expected.is_none_or(|n| dest.metadata().is_ok_and(|md| md.len() == n)) {
+        return Ok(0);
+    }
+    let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let mut req = client.get(url);
+    if have > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
+    }
+    let resp = req.send().await.map_err(|e| {
+        VoiceCliError::Model(format!(
+            "GET {url} failed: {e}（经 hf-mirror 时小文件会 308 到 huggingface.co，需 HTTPS_PROXY）"
+        ))
+    })?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(VoiceCliError::Model(format!(
+            "GET {url} returned HTTP {status}"
+        )));
+    }
+    let append = status == reqwest::StatusCode::PARTIAL_CONTENT;
+    let content_len = resp.content_length().unwrap_or(0);
+    let total = if append {
+        have + content_len
+    } else {
+        content_len
+    };
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .append(append)
+        .truncate(!append)
+        .create(true)
+        .open(&part)
+        .map_err(|e| VoiceCliError::Model(format!("open {}: {e}", part.display())))?;
+    let mut written = if append { have } else { 0 };
+    let mut next_report = (written / (64 * 1024 * 1024) + 1) * 64 * 1024 * 1024;
+    let mut stream = resp.bytes_stream();
+    use futures::StreamExt as _;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|e| VoiceCliError::Model(format!("stream {url}: {e}（重跑将断点续传）")))?;
+        std::io::Write::write_all(&mut file, &chunk)
+            .map_err(|e| VoiceCliError::Model(format!("write {}: {e}", part.display())))?;
+        written += chunk.len() as u64;
+        if written >= next_report {
+            next_report += 64 * 1024 * 1024;
+            info!(
+                "  {} {:.0}/{:.0} MB",
+                dest.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
+                written as f64 / 1e6,
+                total as f64 / 1e6
+            );
+        }
+    }
+    drop(file);
+    if let Some(n) = expected
+        && n > 0
+        && written != n
+    {
+        return Err(VoiceCliError::Model(format!(
+            "size mismatch for {}: got {written}, expected {n}（删除 .part 后重试）",
+            dest.display()
+        )));
+    }
+    std::fs::rename(&part, dest).map_err(|e| {
+        VoiceCliError::Model(format!(
+            "rename {} -> {}: {e}",
+            part.display(),
+            dest.display()
+        ))
+    })?;
+    Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifests_point_at_config_default_dirs() {
+        // 下载目录名必须与 config 默认 model_dir 一致，否则下载后引擎找不到
+        let cfg = Config::default();
+        assert_eq!(
+            target_dir(&cfg, &TENSA_COHERE),
+            cfg.whisper
+                .engine
+                .tensa
+                .resolve_model_dir(&cfg.whisper.models_dir)
+        );
+        assert_eq!(
+            target_dir(&cfg, &TENSA_VOXCPM),
+            cfg.tts
+                .engine
+                .tensa
+                .resolve_model_dir(
+                    crate::models::config::TtsBackend::VoxCpm,
+                    &cfg.tts.engine.models_dir
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            target_dir(&cfg, &TENSA_INDEXTTS),
+            cfg.tts
+                .engine
+                .tensa
+                .resolve_model_dir(
+                    crate::models::config::TtsBackend::IndexTts,
+                    &cfg.tts.engine.models_dir
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn lookup_and_skip_rules() {
+        assert_eq!(
+            find_manifest("tensa-voxcpm").map(|m| m.dir),
+            Some("VoxCPM2-8bit")
+        );
+        assert!(find_manifest("voxcpm").is_none());
+        assert!(is_skipped("tests/audio/a.wav"));
+        assert!(is_skipped("assets/x.png"));
+        assert!(is_skipped(".gitattributes"));
+        assert!(!is_skipped("alignment_tokenizer/tokenizer.json"));
+    }
+
+    #[test]
+    fn completeness_requires_all_required_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_complete(dir.path(), &TENSA_VOXCPM));
+        std::fs::write(dir.path().join("config.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("model.safetensors"), "x").unwrap();
+        assert!(is_complete(dir.path(), &TENSA_VOXCPM));
+        // 空文件视为缺失
+        std::fs::write(dir.path().join("model.safetensors"), "").unwrap();
+        assert!(!is_complete(dir.path(), &TENSA_VOXCPM));
+    }
+}

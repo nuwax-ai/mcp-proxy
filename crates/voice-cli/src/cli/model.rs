@@ -6,6 +6,30 @@ use tracing::{error, info, warn};
 pub async fn handle_model_download(config: &Config, model_name: &str) -> crate::Result<()> {
     info!("Downloading model: {}", model_name);
 
+    // tensa 模型（`tensa-cohere` / `tensa-voxcpm` / `tensa-indextts`）：HF snapshot → {models_dir}/tensa/<dir>
+    if let Some(m) = crate::services::tensa_model_service::find_manifest(model_name) {
+        let target = crate::services::tensa_model_service::target_dir(config, m);
+        if crate::services::tensa_model_service::is_complete(&target, m) {
+            info!(
+                "Model '{}' already exists at {}",
+                model_name,
+                target.display()
+            );
+            return Ok(());
+        }
+        let (target, report) =
+            crate::services::tensa_model_service::download(config, m, None).await?;
+        println!(
+            "✓ {} ({}) -> {}  [{} files, {:.1} MB]",
+            m.id,
+            m.kind,
+            target.display(),
+            report.downloaded_files,
+            report.downloaded_bytes as f64 / 1e6
+        );
+        return Ok(());
+    }
+
     // Validate model name
     if !config
         .whisper
@@ -85,6 +109,26 @@ pub async fn handle_model_list(config: &Config) -> crate::Result<()> {
         }
     }
 
+    println!("\n=== tensa Models (GPU; Metal / CUDA) ===");
+    for m in crate::services::tensa_model_service::TENSA_MODELS {
+        let target = crate::services::tensa_model_service::target_dir(config, m);
+        let status = if crate::services::tensa_model_service::is_complete(&target, m) {
+            "✓ Downloaded"
+        } else if target.is_dir() {
+            "◌ Incomplete"
+        } else {
+            "○ Not Downloaded"
+        };
+        println!(
+            "  {} {} ({}, {}) -> {}",
+            status,
+            m.id,
+            m.kind,
+            m.size_hint,
+            target.display()
+        );
+    }
+
     println!("\nModels directory: {}", config.whisper.models_dir);
     println!("Default model: {}", config.whisper.default_model);
 
@@ -128,6 +172,23 @@ pub async fn handle_model_validate(config: &Config) -> crate::Result<()> {
 
 pub async fn handle_model_remove(config: &Config, model_name: &str) -> crate::Result<()> {
     info!("Removing model: {}", model_name);
+
+    // tensa 模型：删除整个 snapshot 目录
+    if let Some(m) = crate::services::tensa_model_service::find_manifest(model_name) {
+        let target = crate::services::tensa_model_service::target_dir(config, m);
+        if !target.is_dir() {
+            warn!("Model '{}' is not downloaded", model_name);
+            return Ok(());
+        }
+        std::fs::remove_dir_all(&target)
+            .map_err(|e| VoiceCliError::Model(format!("remove {}: {e}", target.display())))?;
+        info!(
+            "Successfully removed model: {} ({})",
+            model_name,
+            target.display()
+        );
+        return Ok(());
+    }
 
     let model_service = ModelService::new(config.clone());
 
