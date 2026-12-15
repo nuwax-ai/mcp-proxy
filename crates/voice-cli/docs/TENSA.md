@@ -102,6 +102,14 @@ tts:
 
 首次请求含模型加载（Cohere 冷启动 ~8 s / VoxCPM ~8 s，视磁盘而定）；`preload: true` 可提前加载。
 
+## 5.1 完整 GPU 档实测（`--features cuda,tensa-cuda`，RTX 3090）
+
+2026-12-15 在 RTX 3090（driver 595 + CUDA 12.6 toolkit）实测：release 构建 8m19s（binary 816MB），按
+bundle 布局（binary + 4 个 sherpa CUDA .so，rpath `$ORIGIN`）直接启动；日志 `tensa GPU backend ready
+device="NVIDIA GeForce RTX 3090"`，tensa 集成脚本 16/16 通过；同二进制里 whisper large-v3（`engine=whisper`）
+走 CUDA0 成功；Kokoro `tts.engine.provider: cuda` 需另补 **CUDA 12.9 runtime（libcudart）+ cuDNN 9**
+（只有 12.6 toolkit 时 provider 加载 abort），补齐后 24 kHz 输出正常。详见 MAINTAINER 构建配方注释。
+
 ## 6. 效果验证（官方测试集）
 
 **STT**（Cohere 官方 28 条 FLEURS，14 语言×2，CUDA 实测）：

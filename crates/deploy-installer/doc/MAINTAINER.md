@@ -294,6 +294,18 @@ readelf -d target/release/voice-cli | grep RUNPATH   # 应含 $ORIGIN
 #           voice-cli model download tensa-cohere，否则启动日志提示已自动回退 whisper）
 # providers_cuda/shared 两枚 .so 来自 sherpa-onnx CUDA 预编译包（SHERPA_ONNX_LIB_DIR），
 # 供全部 sherpa-onnx 引擎（含 sensevoice）走 GPU；详见 crates/voice-cli/deploy/README.md
+#
+# ⚠️ sherpa CUDA EP 的运行时版本要求（1.13.8 / onnxruntime 1.28.2 实测）：需要 CUDA 12.9 的
+#   libcudart（`cudaLibraryGetKernel` 符号）+ cuDNN 9。只有 CUDA 12.6 toolkit 的机器上，设置
+#   provider: cuda（tts.engine.provider 或 whisper.engine.sherpa.provider）会在加载时 abort：
+#   `undefined symbol: cudaLibraryGetKernel, version libcudart.so.12` / cuDNN 初始化失败。
+#   补法：pip 下载 nvidia-cuda-runtime-cu12(12.9)+nvidia-cudnn-cu12(9) 的 lib 目录并经
+#   LD_LIBRARY_PATH（或部署参数 --cuda-lib-dir / --cudnn-lib-dir）提供。只用 whisper-cuda（cublas）
+#   和 tensa（libnvrtc）不需要升级：12.6 toolkit 实测通过。
+# 2026-12-15 RTX 3090(driver 595 + CUDA 12.6 toolkit) 实测：本组合 release 构建 8m19s；staging
+# （binary+4 so）启动出现 tensa GPU backend ready，集成脚本 16/16；whisper large-v3 `engine=whisper`
+# 日志 `ggml_cuda_init: found 1 CUDA devices` + CUDA0、4s；Kokoro `provider: cuda` 补 12.9 runtime+cuDNN9
+# 后 24kHz/4.22s、热请求 0.86s（未补时进程 abort）。
 ```
 
 打包/上传/校验（staging 目录需收齐 voice-cli + 4×`.so`）：

@@ -86,15 +86,47 @@ pub fn find_manifest(id: &str) -> Option<&'static TensaModelManifest> {
     TENSA_MODELS.iter().find(|m| m.id == id)
 }
 
-/// 模型根目录：STT 在 `whisper.models_dir`，TTS 在 `tts.engine.models_dir`（与 config 默认 model_dir 一致）
+/// 模型根目录：与引擎的 `resolve_model_dir` 一致 —— 显式 `model_dir` 优先，否则
+/// `{models_dir}/tensa/{manifest.dir}`（STT 用 `whisper.models_dir`，TTS 用 `tts.engine.models_dir`）。
+/// 这样 `model list` / `model download` 与运行时实际加载的目录一致。
 #[must_use]
 pub fn target_dir(config: &Config, m: &TensaModelManifest) -> PathBuf {
-    let models_dir = if m.kind == "TTS" {
-        &config.tts.engine.models_dir
-    } else {
-        &config.whisper.models_dir
-    };
-    Path::new(models_dir).join("tensa").join(m.dir)
+    use crate::models::config::TtsBackend;
+    match m.id {
+        "tensa-cohere" => config
+            .whisper
+            .engine
+            .tensa
+            .resolve_model_dir(&config.whisper.models_dir),
+        "tensa-voxcpm" => config
+            .tts
+            .engine
+            .tensa
+            .resolve_model_dir(TtsBackend::VoxCpm, &config.tts.engine.models_dir)
+            .unwrap_or_else(|| {
+                Path::new(&config.tts.engine.models_dir)
+                    .join("tensa")
+                    .join(m.dir)
+            }),
+        "tensa-indextts" => config
+            .tts
+            .engine
+            .tensa
+            .resolve_model_dir(TtsBackend::IndexTts, &config.tts.engine.models_dir)
+            .unwrap_or_else(|| {
+                Path::new(&config.tts.engine.models_dir)
+                    .join("tensa")
+                    .join(m.dir)
+            }),
+        _ => {
+            let models_dir = if m.kind == "TTS" {
+                &config.tts.engine.models_dir
+            } else {
+                &config.whisper.models_dir
+            };
+            Path::new(models_dir).join("tensa").join(m.dir)
+        }
+    }
 }
 
 /// 必备文件是否齐全（展示 / 回退判定用；不校验权重内容）
@@ -368,6 +400,27 @@ mod tests {
                     &cfg.tts.engine.models_dir
                 )
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn target_dir_honors_explicit_tensa_model_dir() {
+        // 用户显式配置 model_dir 后，model list / download 必须按同一路径判定/落盘
+        let mut cfg = Config::default();
+        cfg.whisper.engine.tensa.model_dir = Some("/custom/cohere".to_owned());
+        cfg.tts.engine.tensa.voxcpm.model_dir = Some("/custom/voxcpm".to_owned());
+        cfg.tts.engine.tensa.indextts.model_dir = Some("/custom/indextts".to_owned());
+        assert_eq!(
+            target_dir(&cfg, &TENSA_COHERE),
+            PathBuf::from("/custom/cohere")
+        );
+        assert_eq!(
+            target_dir(&cfg, &TENSA_VOXCPM),
+            PathBuf::from("/custom/voxcpm")
+        );
+        assert_eq!(
+            target_dir(&cfg, &TENSA_INDEXTTS),
+            PathBuf::from("/custom/indextts")
         );
     }
 

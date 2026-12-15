@@ -42,11 +42,11 @@ cargo build --release -p voice-cli --features cuda
 上面 `--features cuda` + `SHERPA_ONNX_ARCHIVE_DIR` 编的是 **whisper CUDA + sherpa 静态 CPU**（sherpa 预编译 static 包无 CUDA EP，同 Mac static 无 CoreML）。要 sherpa 三引擎也走 GPU（A6000），用 sherpa 官方 **CUDA 预编译包**（shared .so，含 `libonnxruntime_providers_cuda.so`）：
 
 ```bash
-# 1. 拉 sherpa CUDA 预编译包（CUDA 12.x + cuDNN 9.x；钉 v1.13.3，1.13.4 的 ort 1.27.0 启动 SIGKILL）
+# 1. 拉 sherpa CUDA 预编译包（对应当前 Cargo pin 的 1.13.8：CUDA 12.x + cuDNN 9.x + onnxruntime 1.28.2）
 curl -fL -o /tmp/sherpa-cuda.tar.bz2 \
-  https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.3/sherpa-onnx-v1.13.3-cuda-12.x-cudnn-9.x-linux-x64-gpu.tar.bz2
+  https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-cuda-12.x-cudnn-9.x-onnxruntime1.28.2-linux-x64-gpu.tar.bz2
 mkdir -p ~/sherpa-cuda && tar xjf /tmp/sherpa-cuda.tar.bz2 -C ~/sherpa-cuda
-CUDA_LIB=~/sherpa-cuda/sherpa-onnx-v1.13.3-cuda-12.x-cudnn-9.x-linux-x64-gpu/lib
+CUDA_LIB=~/sherpa-cuda/sherpa-onnx-v1.13.8-cuda-12.x-cudnn-9.x-onnxruntime1.28.2-linux-x64-gpu/lib
 
 # 2. 编译（SHERPA_ONNX_LIB_DIR 指向 CUDA 包，而非静态缓存；必须设 CUDACXX 否则 whisper.cpp cmake 报 No CMAKE_CUDA_COMPILER）
 export PATH=/usr/local/cuda/bin:$PATH CUDACXX=/usr/local/cuda/bin/nvcc
@@ -57,6 +57,9 @@ INSTALL_DIR=/home/$USER/workspace/voice-server
 cp target/release/voice-cli $CUDA_LIB/libsherpa-onnx-c-api.so $CUDA_LIB/libonnxruntime.so \
    $CUDA_LIB/libonnxruntime_providers_cuda.so $CUDA_LIB/libonnxruntime_providers_shared.so $INSTALL_DIR/
 
+# ⚠️ 1.13.8 的 CUDA provider 还需要 CUDA 12.9 的 libcudart（系统只有 12.6 toolkit 时加载报
+# `undefined symbol: cudaLibraryGetKernel` 并 abort 进程）——装 nvidia-cuda-runtime-cu12==12.9.*
+# 的 lib 目录并加入 LD_LIBRARY_PATH。仅 whisper-cuda / tensa 不需要这一步。
 # 4. cuDNN 9.x（libonnxruntime_providers_cuda.so 依赖；二选一）
 pip install nvidia-cudnn-cu12    # → .../site-packages/nvidia/cudnn/lib/libcudnn.so.9
 # 或借用同机 document-parser venv 的 cuDNN（LD_LIBRARY_PATH 指过去）
