@@ -8,7 +8,7 @@
 #
 # Jobs:
 #   resolve  — version/channel guard (runs once)
-#   build    — per-platform matrix (macos-14 → darwin-arm64, ubuntu-22.04 → linux-x64,
+#   build    — per-platform matrix (macos-15 → darwin-arm64, ubuntu-22.04 → linux-x64,
 #              windows-latest → windows-x64[voice-cli 尝试构建，失败降级两件套]):
 #              build binaries into vendor/<key>/ + smoke test on the native OS,
 #              upload the slice as an artifact
@@ -91,7 +91,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             vendor_key: darwin-arm64
           - os: ubuntu-22.04

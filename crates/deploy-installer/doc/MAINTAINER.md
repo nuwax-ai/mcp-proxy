@@ -93,7 +93,7 @@ OSS 大文件 URL 模板在 `vendor/templates/manifest.json`（`assetVersion` �
 
 Workflow：[`.github/workflows/deploy-installer-release.yml`](../../../.github/workflows/deploy-installer-release.yml)
 
-三段式：`resolve`（版本/渠道守卫）→ `build` 矩阵（`macos-14` → darwin-arm64、
+三段式：`resolve`（版本/渠道守卫）→ `build` 矩阵（`macos-15` → darwin-arm64、
 `ubuntu-22.04` → linux-x64、`windows-latest` → windows-x64[voice-cli 失败自动降级两件套]，各自构建 + 原生 smoke + 上传切片 artifact）→
 `publish`（合并切片 → 戳版本 → 校验双平台齐全 → `npm publish` → 记录 tarball 体积）。
 
