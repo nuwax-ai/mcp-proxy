@@ -23,7 +23,7 @@ pub fn install_task(spec: &ServiceSpec, dry_run: bool, _enable: bool, start: boo
         println!("(dry-run: no files written, service manager not invoked)");
         return Ok(());
     }
-    crate::installer::write_user_file(&xml_path, &xml, None)?;
+    crate::render_task::write_task_xml(&xml_path, &xml)?;
 
     let name = spec.task_name();
     if task_scheduler::task_exists(&name) {
@@ -256,9 +256,9 @@ pub fn status_task(spec: &ServiceSpec) -> Result<()> {
     println!("--- task xml ---");
     match task_scheduler::query_xml(&name) {
         Ok(text) => println!("{text}"),
-        Err(_) => match fs::read_to_string(spec.task_xml_path()) {
-            Ok(text) => println!("{text}"),
-            Err(_) => println!("(task not registered and no persisted xml)"),
+        Err(_) => match crate::render_task::read_task_xml(&spec.task_xml_path()) {
+            Some(text) => println!("{text}"),
+            None => println!("(task not registered and no persisted xml)"),
         },
     }
     println!("--- recent logs ---");

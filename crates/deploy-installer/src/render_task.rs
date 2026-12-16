@@ -20,6 +20,39 @@
 use crate::error::{InstallerError, Result};
 use crate::spec::ServiceSpec;
 
+/// 以 Task Scheduler 要求的 UTF-16LE+BOM 编码写入任务定义 XML。
+///
+/// `render_task_xml` 的 XML 声明是 `encoding="UTF-16"`；把该字符串直接按 UTF-8
+/// 落盘会让 `schtasks /create /xml` 报“无法切换编码/拒绝访问”（2026-12-16 Win10
+/// 19045 实测）。所有写 task XML 的路径必须走本函数。
+pub fn write_task_xml(path: &std::path::Path, xml: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut bytes = Vec::with_capacity(2 + xml.len() * 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in xml.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    std::fs::write(path, bytes)
+}
+
+/// 读取 task XML：优先 UTF-16LE+BOM（新格式），也兼容旧的 UTF-8 文件（升级迁移用）。
+pub fn read_task_xml(path: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        if rest.len() % 2 != 0 {
+            return None;
+        }
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16(&units).ok();
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// 渲染 Windows 任务计划程序任务定义 XML。
 ///
 /// `run_at_logon=false` 时触发器渲染为禁用（对齐 launchd 的 `run_at_load` 语义，
@@ -167,6 +200,25 @@ mod tests {
     #[test]
     fn xml_escape_covers_five_entities() {
         assert_eq!(xml_escape("&<>\"'"), "&amp;&lt;&gt;&quot;&apos;");
+    }
+
+    #[test]
+    fn task_xml_roundtrips_as_utf16le_with_bom() {
+        let path = std::env::temp_dir().join(format!(
+            "nuwax-render-task-{}-{}.xml",
+            std::process::id(),
+            line!()
+        ));
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<Task>中文</Task>\n";
+        write_task_xml(&path, xml).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            &bytes[..2],
+            b"\xFF\xFE",
+            "task XML must be UTF-16LE with BOM"
+        );
+        assert_eq!(read_task_xml(&path).as_deref(), Some(xml));
+        let _ = std::fs::remove_file(path);
     }
 }
 

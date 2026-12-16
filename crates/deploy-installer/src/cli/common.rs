@@ -406,14 +406,14 @@ mod tests {
 fn refresh_stale_task_definition(service: &str, install_dir: &Path) {
     let name = format!("com.nuwax.{service}");
     let xml_path = install_dir.join(format!("{name}.task.xml"));
-    let Ok(xml) = fs::read_to_string(&xml_path) else {
+    let Some(xml) = crate::render_task::read_task_xml(&xml_path) else {
         return;
     };
     let migrated = crate::render_task::strip_restart_on_failure(&xml);
     if migrated.as_ref() == xml {
         return;
     }
-    if crate::installer::write_user_file(&xml_path, &migrated, None).is_err() {
+    if crate::render_task::write_task_xml(&xml_path, &migrated).is_err() {
         return;
     }
     match crate::task_scheduler::create_from_xml(&name, &xml_path) {
