@@ -1,7 +1,7 @@
 //! 任务计划程序（TaskScheduler）后端的服务生命周期实现。
 //!
 //! 由 [`crate::service_mgr`] 的 install/uninstall/restart/status 在 Windows
-//! 平台分发调用；直接驱动 [`crate::task_scheduler`]（schtasks 包装）。
+//! 平台分发调用；直接驱动 [`crate::task_scheduler`]（Task Scheduler COM API）。
 
 use crate::error::{InstallerError, Result};
 use crate::render_task::render_task_xml;
@@ -122,7 +122,7 @@ pub fn start_task(spec: &ServiceSpec) -> Result<()> {
 }
 
 /// 终态启动协议：`/run` → curl /health 轮询（per_attempt）→ 未通自动再
-/// `/run`（≤3 次）→ 全败报错。schtasks 的"已在运行"等命令错误一律忽略，
+/// `/run`（≤3 次）→ 全败报错。任务启动的"已在运行"等错误一律忽略，
 /// 健康探测是唯一判定。每轮 40s：document-parser 冷启动（MinerU 环境检查）
 /// 可达 2 分钟，3×40s 覆盖；voice-cli 常规 10-20s 出头首轮即过。
 fn run_until_healthy(

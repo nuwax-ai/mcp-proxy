@@ -2,7 +2,7 @@
 //!
 //! macOS launchd uses user-level LaunchAgents. Linux systemd uses system-level units; when the
 //! process is not root, file writes and `systemctl` run through the sudo helpers in [`crate::systemd`].
-//! Windows Task Scheduler goes through the schtasks wrapper in [`crate::task_scheduler`]
+//! Windows Task Scheduler goes through the COM API in [`crate::task_scheduler`]
 //! (per-user S4U logon-triggered task; no service-manager crate involvement).
 
 use crate::error::{InstallerError, Result};

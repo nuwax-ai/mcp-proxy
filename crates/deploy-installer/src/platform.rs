@@ -3,7 +3,7 @@
 pub enum ServiceBackend {
     Systemd,
     Launchd,
-    /// Windows 任务计划程序（schtasks）：外部管理控制台 exe，与 launchd 的
+    /// Windows 任务计划程序（Task Scheduler COM）：外部管理控制台 exe，与 launchd 的
     /// 用户级代理、systemd 的系统级单元同层级的服务生命周期后端。
     TaskScheduler,
 }

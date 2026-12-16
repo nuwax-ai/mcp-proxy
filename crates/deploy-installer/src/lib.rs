@@ -1,6 +1,6 @@
 //! Shared library to render and install service units (systemd on Linux, launchd on macOS,
 //! Task Scheduler on Windows) via the [`service-manager`](https://github.com/chipsenkbeil/service-manager-rs)
-//! crate (launchd/systemd) and the schtasks wrapper module (Windows).
+//! crate (launchd/systemd) and the Task Scheduler COM module (Windows).
 //!
 //! Callers (voice-cli / document-parser / deploy-installer CLI) build a [`ServiceSpec`] and call
 //! [`install`] / [`uninstall`] / [`status`] / [`restart`].
