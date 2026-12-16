@@ -85,25 +85,26 @@ pub const TENSA_INDEXTTS: TensaModelManifest = TensaModelManifest {
 pub const INDEXTTS_HIFI_REPO: &str = "AEmotionStudio/lavasr-models";
 pub const INDEXTTS_HIFI_REVISION: &str = "291b7810dcd42e111b114fcc6cf07d0d021b9bea";
 pub const INDEXTTS_HIFI_FILE: &str = "enhancer_v2/model.safetensors";
+/// 与 index-tts-rs-core `HIFI_WEIGHTS_BLAKE3` 相同（下载后提前校验，坏文件不再等到引擎加载时才发现）。
+pub const INDEXTTS_HIFI_BLAKE3: &str =
+    "e104610625b3a16b05f88dad36a26b7c47e7554c15011da64331988bba1007e2";
 
 /// 与 index-tts-rs-core `candidate_hf_hub_roots()` 完全相同的优先级与顺序
 /// （`HF_HUB_CACHE` → `HF_HOME/hub` → `~/.cache/huggingface/hub`）；`resolve_hifi_weights()` 会
 /// 依次查找第一个存在的 snapshot 文件，所以我们判断“已就绪”也必须查全部 roots，而下载落到第一个 root。
-fn hifi_hub_roots() -> Vec<PathBuf> {
+fn hifi_roots_from(
+    hub_cache: Option<&str>,
+    hf_home: Option<&str>,
+    home: Option<&str>,
+) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Ok(v) = std::env::var("HF_HUB_CACHE")
-        && !v.trim().is_empty()
-    {
+    if let Some(v) = hub_cache.filter(|v| !v.trim().is_empty()) {
         roots.push(PathBuf::from(v));
     }
-    if let Ok(v) = std::env::var("HF_HOME")
-        && !v.trim().is_empty()
-    {
+    if let Some(v) = hf_home.filter(|v| !v.trim().is_empty()) {
         roots.push(PathBuf::from(v).join("hub"));
     }
-    if let Ok(h) = std::env::var("HOME")
-        && !h.trim().is_empty()
-    {
+    if let Some(h) = home.filter(|h| !h.trim().is_empty()) {
         roots.push(
             PathBuf::from(h)
                 .join(".cache")
@@ -112,6 +113,20 @@ fn hifi_hub_roots() -> Vec<PathBuf> {
         );
     }
     roots
+}
+
+fn hifi_hub_roots() -> Vec<PathBuf> {
+    let hub_cache = std::env::var("HF_HUB_CACHE").ok();
+    let hf_home = std::env::var("HF_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    hifi_roots_from(hub_cache.as_deref(), hf_home.as_deref(), home.as_deref())
+}
+
+/// enhancer 文件的内容是否匹配引擎钉死的 BLAKE3（与 `resolve_hifi_weights()` 同一常量）。
+fn hifi_digest_ok(path: &Path) -> bool {
+    std::fs::read(path)
+        .ok()
+        .is_some_and(|bytes| blake3::hash(&bytes).to_hex().as_str() == INDEXTTS_HIFI_BLAKE3)
 }
 
 /// enhancer 在给定 hub root 下的固定 snapshot 路径（与引擎的 `resolve_hifi_weights` layout 一致）。
@@ -129,7 +144,7 @@ pub fn is_indextts_hifi_present() -> bool {
     hifi_hub_roots()
         .into_iter()
         .map(|root| hifi_path_in_root(&root))
-        .any(|p| p.is_file() && p.metadata().is_ok_and(|md| md.len() > 0))
+        .any(|p| p.is_file() && p.metadata().is_ok_and(|md| md.len() > 0) && hifi_digest_ok(&p))
 }
 
 /// `model remove tensa-indextts` 时清理 enhancer（跨所有候选 root，返回删除的字节数）。
@@ -200,16 +215,31 @@ async fn ensure_indextts_hifi(
             ))
         })?;
     let expected = entry.size;
-    if dest.is_file() && expected.is_some_and(|n| dest.metadata().is_ok_and(|md| md.len() == n)) {
+    if dest.is_file()
+        && expected.is_some_and(|n| dest.metadata().is_ok_and(|md| md.len() == n))
+        && hifi_digest_ok(&dest)
+    {
         report.skipped_files += 1;
         info!("IndexTTS 48 kHz enhancer already at {}", dest.display());
         return Ok(());
+    }
+    // 已有文件但 digest 不对（或大小不对）→ 先删掉再下载：download_file 的
+    // “存在且大小匹配就跳过”逻辑会把坏文件当有效文件。
+    if dest.is_file() && expected.is_some_and(|n| dest.metadata().is_ok_and(|md| md.len() == n)) {
+        std::fs::remove_file(&dest)
+            .map_err(|e| VoiceCliError::Model(format!("remove stale {}: {e}", dest.display())))?;
     }
     let url = format!(
         "{}/{}/resolve/{}/{}",
         endpoint, INDEXTTS_HIFI_REPO, INDEXTTS_HIFI_REVISION, INDEXTTS_HIFI_FILE
     );
     let bytes = download_file(client, &url, &dest, expected).await?;
+    if !hifi_digest_ok(&dest) {
+        return Err(VoiceCliError::Model(format!(
+            "IndexTTS 48 kHz enhancer BLAKE3 mismatch at {}（可删除该文件后重跑 model download tensa-indextts）",
+            dest.display()
+        )));
+    }
     report.downloaded_files += 1;
     report.downloaded_bytes += bytes;
     info!("IndexTTS 48 kHz enhancer ready at {}", dest.display());
@@ -588,6 +618,22 @@ mod tests {
         );
         assert_eq!(INDEXTTS_HIFI_REPO, "AEmotionStudio/lavasr-models");
         assert_eq!(INDEXTTS_HIFI_FILE, "enhancer_v2/model.safetensors");
+    }
+
+    #[test]
+    fn hifi_roots_follow_engine_priority() {
+        let roots = hifi_roots_from(Some("/hc"), Some("/home/hf"), Some("/home/u"));
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("/hc"),
+                PathBuf::from("/home/hf/hub"),
+                PathBuf::from("/home/u/.cache/huggingface/hub")
+            ]
+        );
+        // 空/空白环境变量被忽略，顺序保持
+        let roots = hifi_roots_from(Some("  "), None, Some("/u"));
+        assert_eq!(roots, vec![PathBuf::from("/u/.cache/huggingface/hub")]);
     }
 
     #[test]

@@ -78,6 +78,8 @@ bytes = { workspace = true }
 futures = { workspace = true }
 uuid = { workspace = true, features = ["v4","v7"] }
 base64 = { workspace = true }
+# IndexTTS 48 kHz enhancer 下载后校验（与引擎 resolve_hifi_weights 的 BLAKE3 常量一致）
+blake3 = "1"
 tempfile = { workspace = true }
 dirs = { workspace = true }
 url = { workspace = true }

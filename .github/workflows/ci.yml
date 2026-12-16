@@ -4,8 +4,9 @@
 # - 仓库已有 .pre-commit-config.yaml，但仅本地自愿执行，此 workflow 为强制兜底。
 # - clippy/test 只覆盖 workspace default-members（不含 fastembed：ort-sys 编译期需联网
 #   下载预编译库且耗时数分钟；显式 -p fastembed-server 或 --workspace 才会碰它）。
-# - check-heavy 额外校验可离线编译的重型 crate；voice-cli 因 sherpa-onnx 需在编译期
-#   从 GitHub releases 下载预编译库（依赖网络与缓存），暂不纳入硬性门禁。
+# - check-heavy 额外校验可离线编译的重型 crate。voice-cli 单列 check-voice-cli job
+#   （Linux CPU 单测）：sherpa-onnx 编译期需从 GitHub releases 下载预编译库，因此
+#   单独成 job，且刻意不使用 rust-cache（缓存驱逐预编译大库会导致链接失败）。
 
 name: CI
 
@@ -82,3 +83,19 @@ jobs:
       # 盲区，这里一并覆盖
       - name: cargo check
         run: cargo check -p deploy-installer -p document-parser --all-targets
+
+  check-voice-cli:
+    name: Check + unit test voice-cli (Linux CPU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # 不缓存 target：sherpa-onnx / onnxruntime 的构建期预编译库被缓存驱逐后
+      # 指纹仍 fresh 但文件缺失，链接会失败（同 release workflow 的说明）。
+      - name: Install voice-cli build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev clang cmake \
+            libxcb1 libxkbcommon-x11-0 libgl1 libglib2.0-0
+      - name: cargo test -p voice-cli --lib (CPU)
+        run: cargo test -p voice-cli --lib

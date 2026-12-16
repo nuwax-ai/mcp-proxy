@@ -8939,6 +8939,7 @@ dependencies = [
  "apalis-sqlite",
  "axum",
  "base64 0.23.1",
+ "blake3",
  "bytes",
  "chrono",
  "clap",

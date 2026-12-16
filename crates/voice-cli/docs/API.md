@@ -334,6 +334,43 @@ echo "=== ALL PASSED ==="
 
 ---
 
+## 10.1 tensa GPU 后端新增的可选字段（向后兼容）
+
+GPU 构建（macOS `--features tensa` / Linux NVIDIA bundle `--features cuda,tensa-cuda`）默认启用 tensa 后端。
+新增字段全部可选，旧客户端无需改动；完整契约见 `docs/TENSA.md` 与 `/api/docs`（OpenAPI）。
+
+**STT**
+
+- 同步 `/transcribe` multipart 新增 `engine`（`tensa` / `whisper` / `sensevoice` / `fireredasr2` /
+  `funasrnano` / `qwen3asr`，仅同步请求可临时覆盖；异步任务按 config 的 `whisper.engine.backend`）
+  与 `mode`（`clean` 默认去口水词 / `verbatim` 逐字，仅 tensa 生效）。
+- 响应新增 `words[]`（词级时间戳，仅 tensa 填充）与 `mode`；`text` / `segments` 保持兼容。
+- 流式 WS 的引擎由 config `whisper.streaming.engine` 决定（GPU 构建默认 `tensa`），start 帧协议不变；
+  tensa 流式忽略 `model` / `initial_prompt`。
+- 自动语种：tensa 自动模式下只有 zh/ja 会回填 `language`（按文字脚本推断），其它语种请显式传 `language`。
+
+**TTS**（`/api/v1/tts`、`/api/v1/tasks/tts`、`/api/v1/stream/tts` 同名字段）
+
+- `model` 支持后端别名 `voxcpm`（默认，48 kHz）与 `indextts`（22.05 kHz；config `sample_rate: 48000` 时 48 kHz），
+  以及原有的 Kokoro / ZipVoice 模型 id。
+- 新增可选字段：`voice`（voxcpm 预置音色名如 `customer-assistant`，或 indextts `.itts_voice` 档案名；清单见
+  `/api/v1/tts/voices`）、`reference_audio`（base64 WAV）/ `reference_text`（VoxCPM 续写提示）、`instruct`
+  （VoxCPM 自然语言风格指令）、`emotion`（IndexTTS：`happy|angry|sad|afraid|disgusted|melancholic|surprised|calm`）、
+  `cfg_value` / `inference_timesteps`（VoxCPM 解码参数覆盖，默认用 config）。
+
+```bash
+# tensa STT（默认引擎）
+curl -s -F file=@test.wav -F language=zh -F engine=tensa -F mode=clean http://localhost:8077/transcribe
+
+# tensa TTS：VoxCPM 预置音色 / IndexTTS 情感 + 参考音频克隆
+curl -s -X POST http://localhost:8077/api/v1/tts -H 'Content-Type: application/json' \
+  -d '{"model":"voxcpm","text":"你好世界","voice":"customer-assistant"}' -o out.wav
+curl -s -X POST http://localhost:8077/api/v1/tts -H 'Content-Type: application/json' \
+  -d '{"model":"indextts","text":"你好世界","reference_audio":"<base64 WAV>","emotion":"happy"}' -o out2.wav
+```
+
+---
+
 ## 11. 常见接口错误
 
 | HTTP | 场景 | 原因 |
