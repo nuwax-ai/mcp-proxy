@@ -146,29 +146,29 @@ features = ["shared"]
 #
 # 依赖来源：fork soddygo/tensa（crates.io 上 tensa-core/metal/cuda 仅 0.0.1 占位，
 # voxcpm-rs-core 0.3.0 / index-tts-rs-core 0.6.2 落后于仓库）。四个 package 指向同一 tag，
-# Cargo.lock 钉死 commit；fork 相对上游只有两处改动（download feature 可选化、缺 alignment_tokenizer
-# 时的回退与越界守卫），便于同步上游后 rebase 重新打 tag。
+# Cargo.lock 钉死 commit；fork 相对上游（tag v0.1.0-nuwax.2 = 上游 fe2fc4f）只有两处改动
+# （download feature 可选化、缺 alignment_tokenizer 时的回退与越界守卫），便于同步上游后 rebase 重新打 tag。
 [dependencies.tensa]
 git = "https://github.com/soddygo/tensa.git"
-tag = "v0.1.0-nuwax.1"
+tag = "v0.1.0-nuwax.2"
 optional = true
 default-features = false
 
 [dependencies.cohere-transcribe]
 git = "https://github.com/soddygo/tensa.git"
-tag = "v0.1.0-nuwax.1"
+tag = "v0.1.0-nuwax.2"
 optional = true
 default-features = false
 
 [dependencies.voxcpm-rs-core]
 git = "https://github.com/soddygo/tensa.git"
-tag = "v0.1.0-nuwax.1"
+tag = "v0.1.0-nuwax.2"
 optional = true
 default-features = false
 
 [dependencies.index-tts-rs-core]
 git = "https://github.com/soddygo/tensa.git"
-tag = "v0.1.0-nuwax.1"
+tag = "v0.1.0-nuwax.2"
 optional = true
 default-features = false
 

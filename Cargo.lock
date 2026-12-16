@@ -1122,7 +1122,7 @@ dependencies = [
 [[package]]
 name = "cohere-transcribe"
 version = "0.1.0"
-source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.1#79295ce679ba6a56d4ae9ef704b3d894f77db52e"
+source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.2#e0d2474fb5f2862dbec3bf4e5fa2877be2759ed8"
 dependencies = [
  "cohere-transcribe-core",
  "cohere-transcribe-metal-runtime",
@@ -1140,7 +1140,7 @@ dependencies = [
 [[package]]
 name = "cohere-transcribe-core"
 version = "0.1.0"
-source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.1#79295ce679ba6a56d4ae9ef704b3d894f77db52e"
+source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.2#e0d2474fb5f2862dbec3bf4e5fa2877be2759ed8"
 dependencies = [
  "rustfft",
  "serde",
@@ -1152,7 +1152,7 @@ dependencies = [
 [[package]]
 name = "cohere-transcribe-metal-runtime"
 version = "0.1.0"
-source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.1#79295ce679ba6a56d4ae9ef704b3d894f77db52e"
+source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.2#e0d2474fb5f2862dbec3bf4e5fa2877be2759ed8"
 dependencies = [
  "cohere-transcribe-core",
  "half",
@@ -3293,7 +3293,7 @@ checksum = "6e44b0a4eaa4c82f441d50a963f2d5f05a787240aeee097597033e72accfd22f"
 [[package]]
 name = "index-tts-metal-runtime"
 version = "0.7.0"
-source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.1#79295ce679ba6a56d4ae9ef704b3d894f77db52e"
+source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.2#e0d2474fb5f2862dbec3bf4e5fa2877be2759ed8"
 dependencies = [
  "half",
  "tensa-core",
@@ -3307,7 +3307,7 @@ dependencies = [
 [[package]]
 name = "index-tts-rs-core"
 version = "0.7.0"
-source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.1#79295ce679ba6a56d4ae9ef704b3d894f77db52e"
+source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.2#e0d2474fb5f2862dbec3bf4e5fa2877be2759ed8"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -7677,7 +7677,7 @@ dependencies = [
 [[package]]
 name = "tensa"
 version = "0.1.0"
-source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.1#79295ce679ba6a56d4ae9ef704b3d894f77db52e"
+source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.2#e0d2474fb5f2862dbec3bf4e5fa2877be2759ed8"
 dependencies = [
  "tensa-core",
  "tensa-cuda",
@@ -7688,7 +7688,7 @@ dependencies = [
 [[package]]
 name = "tensa-core"
 version = "0.1.0"
-source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.1#79295ce679ba6a56d4ae9ef704b3d894f77db52e"
+source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.2#e0d2474fb5f2862dbec3bf4e5fa2877be2759ed8"
 dependencies = [
  "half",
  "safetensors",
@@ -7701,7 +7701,7 @@ dependencies = [
 [[package]]
 name = "tensa-cuda"
 version = "0.1.0"
-source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.1#79295ce679ba6a56d4ae9ef704b3d894f77db52e"
+source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.2#e0d2474fb5f2862dbec3bf4e5fa2877be2759ed8"
 dependencies = [
  "cudarc",
  "tensa-core",
@@ -7711,7 +7711,7 @@ dependencies = [
 [[package]]
 name = "tensa-metal"
 version = "0.1.0"
-source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.1#79295ce679ba6a56d4ae9ef704b3d894f77db52e"
+source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.2#e0d2474fb5f2862dbec3bf4e5fa2877be2759ed8"
 dependencies = [
  "dispatch2",
  "objc2",
@@ -7724,12 +7724,12 @@ dependencies = [
 [[package]]
 name = "tensa-metal-build"
 version = "0.1.0"
-source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.1#79295ce679ba6a56d4ae9ef704b3d894f77db52e"
+source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.2#e0d2474fb5f2862dbec3bf4e5fa2877be2759ed8"
 
 [[package]]
 name = "tensa-ops"
 version = "0.1.0"
-source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.1#79295ce679ba6a56d4ae9ef704b3d894f77db52e"
+source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.2#e0d2474fb5f2862dbec3bf4e5fa2877be2759ed8"
 dependencies = [
  "tensa-core",
  "tensa-cuda",
@@ -9000,7 +9000,7 @@ dependencies = [
 [[package]]
 name = "voxcpm-au-timepitch"
 version = "0.1.0"
-source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.1#79295ce679ba6a56d4ae9ef704b3d894f77db52e"
+source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.2#e0d2474fb5f2862dbec3bf4e5fa2877be2759ed8"
 dependencies = [
  "objc2-audio-toolbox",
  "objc2-core-audio-types",
@@ -9010,7 +9010,7 @@ dependencies = [
 [[package]]
 name = "voxcpm-metal-runtime"
 version = "0.1.0"
-source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.1#79295ce679ba6a56d4ae9ef704b3d894f77db52e"
+source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.2#e0d2474fb5f2862dbec3bf4e5fa2877be2759ed8"
 dependencies = [
  "half",
  "tensa-core",
@@ -9024,7 +9024,7 @@ dependencies = [
 [[package]]
 name = "voxcpm-rs-core"
 version = "0.3.1"
-source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.1#79295ce679ba6a56d4ae9ef704b3d894f77db52e"
+source = "git+https://github.com/soddygo/tensa.git?tag=v0.1.0-nuwax.2#e0d2474fb5f2862dbec3bf4e5fa2877be2759ed8"
 dependencies = [
  "dirs 6.0.0",
  "getrandom 0.4.4",

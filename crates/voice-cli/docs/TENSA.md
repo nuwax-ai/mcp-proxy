@@ -29,7 +29,7 @@ Linux GPU 档（`voiceCliCuda`）按方案 A 用 `--features cuda,tensa-cuda` �
 
 依赖与工具链注意：
 - tensa workspace 要求 **Rust ≥ 1.100**（本仓库默认构建仍是 1.94 即可；开 feature 的构建请用新稳定版工具链）。
-- 四个 tensa 依赖以 `git + tag v0.1.0-nuwax.1`（fork `soddygo/tensa`）引入。**即使不开 feature，Cargo 仍会解析并拉取该
+- 四个 tensa 依赖以 `git + tag v0.1.0-nuwax.2`（基于上游 `fe2fc4f`）（fork `soddygo/tensa`）引入。**即使不开 feature，Cargo 仍会解析并拉取该
   git 依赖**（写入 `Cargo.lock`），CPU 构建首次需要能访问 GitHub 或已 vendor；离线/vendor 环境需把该 git 源一并预置。
 - `--features tensa-cuda` 只启用 tensa CUDA；想同时让 whisper 走 CUDA 需再加 `cuda`（即 `--features cuda,tensa-cuda`，GPU 档 bundle 用此组合）。
 
