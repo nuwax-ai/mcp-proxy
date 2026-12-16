@@ -37,6 +37,17 @@ pub fn render_task_xml(spec: &ServiceSpec, run_at_logon: bool) -> Result<String>
     let user_id = crate::render::sanitize_unit_value("UserId", &user_id)?;
 
     let trigger_enabled = if run_at_logon { "true" } else { "false" };
+    // 通过 cmd.exe 包装：部分 Windows 10 的 Task Scheduler 对没有 VERSIONINFO 资源的
+    // exe（这些 Rust 产物）直接作为 <Command> 时，schtasks /create /xml 返回
+    // 0x80004005 / 拒绝访问；cmd.exe /c 包装可正常注册并运行（2026-12-16 Windows 10
+    // 19045 实测）。cmd 的 /c 会等待控制台子进程退出，任务状态与停止语义不变。
+    let command = r"C:\Windows\System32\cmd.exe";
+    let command_line = if args.is_empty() {
+        format!("\"{program}\"")
+    } else {
+        format!("\"{program}\" {args}")
+    };
+    let arguments = format!("/c \"{command_line}\"");
 
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
@@ -74,8 +85,8 @@ pub fn render_task_xml(spec: &ServiceSpec, run_at_logon: bool) -> Result<String>
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>{program}</Command>
-      <Arguments>{args}</Arguments>
+      <Command>{command}</Command>
+      <Arguments>{arguments}</Arguments>
       <WorkingDirectory>{install_dir}</WorkingDirectory>
     </Exec>
   </Actions>
@@ -140,7 +151,12 @@ mod tests {
         let xml = render_task_xml(&spec, true).unwrap();
         // schtasks 实测拒绝 Exec 下的 EnvironmentVariables——绝不渲染
         assert!(!xml.contains("EnvironmentVariables"));
-        assert!(xml.contains("<Command>C:\\dp\\document-parser.exe</Command>"));
+        // Windows 10 Task Scheduler 拒绝无 VERSIONINFO 的 Rust exe 直接作 Command
+        // （0x80004005）；统一用 cmd.exe /c 包装。
+        assert!(xml.contains("<Command>C:\\Windows\\System32\\cmd.exe</Command>"));
+        assert!(xml.contains(
+            "<Arguments>/c \"\"C:\\dp\\document-parser.exe\" --config C:\\dp\\config.yml server\"</Arguments>"
+        ));
         assert!(xml.contains("<WorkingDirectory>C:\\dp</WorkingDirectory>"));
         assert!(xml.contains("S4U</LogonType>"));
         assert!(xml.contains("PT0S</ExecutionTimeLimit>"));
