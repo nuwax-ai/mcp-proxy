@@ -246,18 +246,41 @@ pub fn install_service(spec: &ServiceSpec, dry_run: bool, enable: bool, start: b
 
     match backend {
         ServiceBackend::Launchd => {
-            let mgr = native_manager(backend)?;
-            mgr.install(ctx.clone()).map_err(map_io)?;
+            // service-manager 0.11 仍用 legacy `launchctl load/start`；在新版 macOS 上
+            // 会返回成功但 job 实际未加载（升级安装后 /health 一直不通，需手动
+            // service start）。这里直接写 plist，并走与 start/restart 相同的现代
+            // bootstrap + kickstart 兜底 + 健康验证路径。
+            let plist_path = spec.launchd_plist_path();
+            let label_s = ctx.label.to_string();
+            let uid = current_uid();
+            let target = format!("gui/{uid}/{label_s}");
+            if plist_path.exists() {
+                // 升级场景先 bootout 旧 job 并等端口释放，否则新 bootstrap 会 bind 失败。
+                let _ = std::process::Command::new("launchctl")
+                    .args(["bootout", &target])
+                    .output();
+                if let Some(port) = spec.listen_port {
+                    let _ = wait_port_released_soft(port, std::time::Duration::from_secs(30));
+                }
+            }
+            if let Some(parent) = plist_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let contents = ctx.contents.as_deref().unwrap_or_default();
+            fs::write(&plist_path, contents)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&plist_path, fs::Permissions::from_mode(0o644));
+            }
             if start {
-                mgr.start(ServiceStartCtx {
-                    label: ctx.label.clone(),
-                })
-                .map_err(map_io)?;
+                let _ = launchd_bootstrap(&plist_path);
+                launchd_verify_with_kickstart_retry(spec, &label_s)?;
             }
             println!(
                 "Installed LaunchAgent {} → {}",
                 spec.launchd_label(),
-                spec.launchd_plist_path().display()
+                plist_path.display()
             );
             if start {
                 println!("  started");
@@ -360,21 +383,26 @@ pub fn restart_service(spec: &ServiceSpec) -> Result<()> {
 
     match backend {
         ServiceBackend::Launchd => {
-            let mgr = native_manager(backend)?;
-            let _ = mgr.stop(ServiceStopCtx {
-                label: label.clone(),
-            });
-            // stop 后等旧实例真正退出（端口释放）——否则 bootstrap 的新实例
-            // bind 失败而死，且随后的健康验证会被垂死旧实例的响应骗过
-            //（本地实测：restart 打印 Restarted 但实际新旧交替全死再被兜底）
+            // 不用 service-manager 的 legacy stop/start（新版 macOS 会假成功）：
+            // 先 bootout 卸载旧 job，等端口释放，再 bootstrap（带重试）+ 健康验证。
+            let plist = spec.launchd_plist_path();
+            if !plist.exists() {
+                return Err(InstallerError::Other(format!(
+                    "launchd plist not found at {} — service not installed; run install first",
+                    plist.display()
+                )));
+            }
+            let label_s = label.to_string();
+            let uid = current_uid();
+            let target = format!("gui/{uid}/{label_s}");
+            let _ = std::process::Command::new("launchctl")
+                .args(["bootout", &target])
+                .output();
             if let Some(port) = spec.listen_port {
                 wait_port_released_soft(port, std::time::Duration::from_secs(30));
             }
-            mgr.start(ServiceStartCtx {
-                label: label.clone(),
-            })
-            .map_err(map_io)?;
-            launchd_verify_with_kickstart_retry(spec, &label.to_string())?;
+            let _ = launchd_bootstrap(&plist);
+            launchd_verify_with_kickstart_retry(spec, &label_s)?;
             println!("Restarted {}", spec.launchd_label());
         }
         ServiceBackend::Systemd => {
@@ -424,6 +452,32 @@ fn launchctl_kickstart(label: &str) {
     let _ = std::process::Command::new("launchctl")
         .args(["kickstart", "-k", &format!("gui/{uid}/{label}")])
         .status();
+}
+
+/// `launchctl bootstrap` with a brief retry: right after `bootout` (or a port
+/// release) launchd may still report `Bootstrap failed: 5: Input/output error`
+/// for a few hundred ms on newer macOS. Returns the last stderr on failure.
+fn launchd_bootstrap(plist: &std::path::Path) -> std::result::Result<(), String> {
+    let uid = current_uid();
+    let domain = format!("gui/{uid}");
+    let path = plist.to_string_lossy();
+    let mut last_err = String::new();
+    for attempt in 0..10 {
+        match std::process::Command::new("launchctl")
+            .args(["bootstrap", &domain, &path])
+            .output()
+        {
+            Ok(o) if o.status.success() => return Ok(()),
+            Ok(o) => {
+                last_err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+        if attempt < 9 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    }
+    Err(last_err)
 }
 
 /// 终态验证（93 实测三次）：bootstrap 可能静默未生效（服务不拉起，须手动
@@ -571,11 +625,7 @@ pub fn start_service(spec: &ServiceSpec) -> Result<()> {
             // 常见失败原因是 job 已加载（服务可能活着、只是启动慢/暂未响应），
             // 立即 kickstart 会把它误杀重启——交给终态验证判断（30s 健康窗口
             // 不通才 kickstart 重试）；纯 SSH 无 GUI 域的失败同样由验证兜底报错
-            let uid = current_uid();
-            let domain = format!("gui/{uid}");
-            let _ = std::process::Command::new("launchctl")
-                .args(["bootstrap", &domain, &plist.to_string_lossy()])
-                .output();
+            let _ = launchd_bootstrap(&plist);
             if let Err(e) = launchd_verify_with_kickstart_retry(spec, &label_s) {
                 // bootstrap 与 kickstart 双失败：常见于纯 SSH 会话无 GUI 域
                 //（plist 已就位，桌面登录后自启——同 install 的降级语义）
