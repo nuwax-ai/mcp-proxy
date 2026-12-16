@@ -533,6 +533,14 @@ mod tests {
 
     #[test]
     fn optional_ffmpeg_url_covers_all_five_platforms() {
+        // 必须持 ENV_LOCK 并指向仓库 manifest 根：邻近测试会 set_var 到临时 root，
+        // 不设的话本测试会偶发读到无 ffmpeg 键的临时 manifest。
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../npm/deploy-installer/vendor");
+        unsafe {
+            std::env::set_var("NUWAX_DEPLOY_ROOT", root.display().to_string());
+        }
         // ffmpeg 资产五平台键齐全（arm64/amd64 双架构）；直查任意宿主可测
         for key in [
             "darwin-arm64",
