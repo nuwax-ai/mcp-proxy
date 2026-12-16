@@ -27,13 +27,15 @@
 | TTS 异步 | GET | `/api/v1/tasks/tts/{id}` | 查状态 |
 | TTS 异步 | GET | `/api/v1/tasks/tts/{id}/audio` | 下载音频 |
 | **TTS 流式** | WS | `/api/v1/stream/tts` | 增量 PCM |
-| 任务 | GET/DELETE | `/api/v1/tasks/{id}` | 查询/删除 |
-| 任务 | POST | `/api/v1/tasks/{id}/cancel` | 取消 |
-| 任务 | POST | `/api/v1/tasks/{id}/retry` | 重试 |
+| 任务（STT） | GET/DELETE | `/api/v1/tasks/{id}` | 查询/删除 STT 任务 |
+| 任务（STT） | POST | `/api/v1/tasks/{id}/cancel` | 取消 STT 任务 |
+| 任务（STT） | POST | `/api/v1/tasks/{id}/retry` | 重试 STT 任务 |
 | 任务 | GET | `/api/v1/tasks/stats` | STT 任务统计 |
 | 任务 | GET | `/api/v1/tasks/tts/stats` | TTS 任务统计 |
 
 > STT 接口**向后兼容**（旧客户端无感知，新字段全可选）。TTS 接口**全新设计**（无旧 `/tts/sync`）。
+>
+> 任务管理接口（查询/删除/取消/重试）**只作用于 STT 任务**。TTS 异步任务目前只有状态查询（`GET /api/v1/tasks/tts/{id}`，`data` 是 `{"Completed": {...}}` 这类枚举对象）、音频下载（`/api/v1/tasks/tts/{id}/audio`）和统计（`/api/v1/tasks/tts/stats`）；把 TTS task_id 传给 `/api/v1/tasks/{id}` 会返回 404，`cancel`/`retry`/`DELETE` 会返回 `false`。
 
 ---
 
@@ -267,19 +269,19 @@ open tts_stream.wav
 
 ---
 
-## 9. 任务管理（通用）
+## 9. 任务管理（STT）
 
 ```bash
-# 查任意任务（STT/TTS）状态
+# 查 STT 任务状态
 curl -s "http://localhost:8077/api/v1/tasks/<task_id>" | python3 -m json.tool
 
-# 取消
+# 取消（仅 STT 任务）
 curl -s -X POST "http://localhost:8077/api/v1/tasks/<task_id>/cancel"
 
-# 重试
+# 重试（仅 STT 任务）
 curl -s -X POST "http://localhost:8077/api/v1/tasks/<task_id>/retry"
 
-# 删除（TTS 会一并删音频文件）
+# 删除 STT 任务（TTS 任务没有对应的删除接口）
 curl -s -X DELETE "http://localhost:8077/api/v1/tasks/<task_id>"
 
 # STT 任务统计
@@ -288,6 +290,8 @@ curl -s "http://localhost:8077/api/v1/tasks/stats" | python3 -m json.tool
 # TTS 任务统计（对称 STT，查 tts_task_info 表）
 curl -s "http://localhost:8077/api/v1/tasks/tts/stats" | python3 -m json.tool
 ```
+
+TTS 任务状态：`curl -s "http://localhost:8077/api/v1/tasks/tts/<task_id>"`；成功时 `data` 形如 `{"Completed": {"audio_file_path": "...", "duration_seconds": 2.08, ...}}`。TTS 任务音频：`GET /api/v1/tasks/tts/<task_id>/audio`。TTS 任务目前不支持取消、重试、删除。
 
 ---
 

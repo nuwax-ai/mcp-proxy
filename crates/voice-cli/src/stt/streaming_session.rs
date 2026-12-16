@@ -79,6 +79,12 @@ pub trait Decoder: Send + Sync + 'static {
     /// 同步解码 samples → 带时间戳的 segments
     fn decode(&self, samples: &[f32]) -> Result<Vec<SttSegment>, SttError>;
 
+    /// A/B 两次解码是否可以并行发起。Whisper 单实例池不能（第二次 `try_lock` 会直接
+    /// `EngineBusy`），此时 `try_decode` 串行执行 A、B；tensa / 多实例 Whisper 可以。
+    fn supports_parallel_decode(&self) -> bool {
+        true
+    }
+
     /// 握手期预热（默认 no-op）。Whisper 实现预初始化引擎池——把懒加载失败
     /// （模型文件缺失/损坏）从首帧 decode 提前到 ready 之前，客户端能立即
     /// 收到 error 事件而非 ready 后静默断开。
@@ -99,6 +105,10 @@ impl Decoder for WhisperDecoder {
     fn prepare(&self) -> Result<(), SttError> {
         let key = EngineKey::new(&self.model_id);
         get_or_init_whisper(key, self.model_path.clone(), self.pool_size).map(|_| ())
+    }
+
+    fn supports_parallel_decode(&self) -> bool {
+        self.pool_size > 1
     }
 
     fn decode(&self, samples: &[f32]) -> Result<Vec<SttSegment>, SttError> {
@@ -276,11 +286,18 @@ impl StreamingSession {
         let b_samples = self.buffer[..b_len].to_vec();
 
         let timeout = Duration::from_secs(self.cfg.streaming.decode_timeout_sec);
-        // A/B 并行解码（pool_size>1 时真并行降延迟；pool_size=1 时 lock 串行但代码统一）
-        let (res_a, res_b) = tokio::join!(
-            decode_once(self.decoder.clone(), a_samples, timeout),
-            decode_once(self.decoder.clone(), b_samples, timeout),
-        );
+        // pool_size>1 / tensa：A/B 并行降延迟；Whisper 单实例池：A/B 串行，否则第二次
+        // try_lock 必然 EngineBusy。两种顺序对 LA2 等价（A/B 是同一 buffer 的两个裁剪）。
+        let (res_a, res_b) = if self.decoder.supports_parallel_decode() {
+            tokio::join!(
+                decode_once(self.decoder.clone(), a_samples, timeout),
+                decode_once(self.decoder.clone(), b_samples, timeout),
+            )
+        } else {
+            let res_a = decode_once(self.decoder.clone(), a_samples, timeout).await;
+            let res_b = decode_once(self.decoder.clone(), b_samples, timeout).await;
+            (res_a, res_b)
+        };
         let segs_a = res_a?;
         let segs_b = res_b?;
 
@@ -476,6 +493,46 @@ mod tests {
         let mut session = StreamingSession::new(test_cfg(), decoder, tx, cancel);
         let err = session.push_samples(&[0.0f32; 100]).await.unwrap_err();
         assert!(matches!(err, SessionError::Cancelled));
+    }
+
+    /// 单实例 Decoder 声明不可并行时，A/B 必须串行，不能因 try_lock 冲突报 EngineBusy。
+    struct SingleInstanceLockDecoder {
+        busy: Mutex<()>,
+    }
+
+    impl Decoder for SingleInstanceLockDecoder {
+        fn decode(&self, _samples: &[f32]) -> Result<Vec<SttSegment>, SttError> {
+            let _guard = match self.busy.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(SttError::EngineBusy("engine busy".to_string()));
+                }
+            };
+            Ok(vec![SttSegment {
+                start: 0.0,
+                end: 1.0,
+                text: "hello".to_string(),
+            }])
+        }
+
+        fn supports_parallel_decode(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn test_single_instance_decoder_runs_ab_serially() {
+        let decoder = Arc::new(SingleInstanceLockDecoder {
+            busy: Mutex::new(()),
+        });
+        let (tx, _rx) = mpsc::channel(32);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut session = StreamingSession::new(test_cfg(), decoder, tx, cancel);
+        session
+            .push_samples(&vec![0.0f32; 8000])
+            .await
+            .expect("single-instance decoder must not fail with EngineBusy");
     }
 
     /// buffer 超 buffer_max_sec → utterance 切分（清 buffer + reset LA + 已 commit 事件可见）
