@@ -263,12 +263,14 @@ jobs:
         run: |
           set -euo pipefail
           echo "==> verifying @nuwax-ai/deploy-installer@${VERSION} on registry"
-          for i in 1 2 3 4 5; do
+          # 100MB+ 的包 npm 侧处理/传播可能 >60s（0.2.37-beta.1 实测约 6 分钟才可见）。
+          # 校验窗口给足 10 分钟，避免“publish 已成功但 job 报红”的假失败。
+          for i in $(seq 1 40); do
             if npm view "@nuwax-ai/deploy-installer@${VERSION}" version >/dev/null 2>&1; then
               echo "  ✅ version ${VERSION} visible on registry"
               break
             fi
-            if [[ $i -eq 5 ]]; then
+            if [[ $i -eq 40 ]]; then
               echo "::error::version ${VERSION} not visible on registry after publish"
               exit 1
             fi
