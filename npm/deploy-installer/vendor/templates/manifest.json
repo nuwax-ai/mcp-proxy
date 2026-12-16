@@ -1,5 +1,5 @@
 {
-  "version": "0.2.38-beta.2",
+  "version": "0.2.38-beta.3",
   "assetVersion": "0.2.38",
   "optionalAssets": {
     "venv": {
@@ -26,7 +26,7 @@
       "linux-x64": "https://nuwa-packages.oss-rg-china-mainland.aliyuncs.com/uploads/voice-cli/v0.2.38/voice-cli-cuda-linux-x64-0.2.38.tar.gz"
     },
     "voiceCliVulkan": {
-      "linux-x64": "https://nuwa-packages.oss-rg-china-mainland.aliyuncs.com/uploads/voice-cli/v0.2.34/voice-cli-vulkan-linux-x64-0.2.34.tar.gz"
+      "linux-x64": "https://nuwa-packages.oss-rg-china-mainland.aliyuncs.com/uploads/voice-cli/v0.2.38/voice-cli-vulkan-linux-x64-0.2.38.tar.gz"
     },
     "mineruModels": {
       "darwin-arm64": "https://nuwa-packages.oss-rg-china-mainland.aliyuncs.com/uploads/document-parser/models/mineru-pipeline-models-pdf-extract-kit-1.0.tar.gz",
