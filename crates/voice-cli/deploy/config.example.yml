@@ -26,7 +26,8 @@ whisper:
     worker_timeout: 3600
   # engine:                        # STT 引擎配置（可选，全部有默认值）
   #   output_script: "simplified"  # 输出脚本：simplified(默认,繁→简;英文透传) / original(原样输出)
-  #   backend: "whisper"           # STT 后端：whisper(默认) / sensevoice / fireredasr2 / funasrnano / qwen3asr。
+  #   backend: "whisper"           # STT 后端：whisper / sensevoice / fireredasr2 / funasrnano / qwen3asr / tensa。
+  #                                 #   **默认随平台**：GPU 构建 tensa（Cohere Transcribe 2）；CPU 构建 whisper。
   #                                 #   四者均走 sherpa-onnx（与 TTS 同库），仅批量、原生简体中文，无需 feature 门控；
   #                                 #   Mac 可经下方 sherpa.provider=coreml 走 GPU/ANE。
   #                                 #   sensevoice：中英日韩粤，int8 228M，中文 CER 优于 whisper、CPU ~90ms/5.6s 音频。
@@ -48,8 +49,9 @@ whisper:
   #       hotwords: ""
   #       max_new_tokens: 1024     # 生成 token 上限（长音频调高；sherpa Rust 默认 128 偏小）
   # streaming:                     # STT 流式（可选，全部有默认值）
-  #   engine: "whisper"           # 流式引擎（与批量 backend 解耦；默认 whisper——唯一支持 LA2 真流式；
-  #                                 #   sherpa-onnx 四引擎（含 sensevoice）是离线模型无流式能力）。加新流式引擎见 build_streaming_decoder
+  #   engine: "whisper"           # 流式引擎（与批量 backend 解耦；**GPU 构建默认 tensa，CPU 构建默认 whisper**）。
+  #                                 #   whisper 为真 LA2 流式；tensa 为 Cohere + 周期重解码 + LA2；
+  #                                 #   sherpa-onnx 四引擎（含 sensevoice）是离线模型无流式能力。
   #   model: "large-v3"           # 流式 whisper 模型（None = 回退 default_model；可与批量 whisper 默认解耦）
   #   decode_interval_sec: 0.5     # 解码触发间隔
   #   tail_trim_sec: 0.3           # B 解码尾部裁剪
@@ -59,7 +61,7 @@ whisper:
   #   decode_timeout_sec: 30
   #   compare_granularity: "auto"  # auto（按 language 推断）/ char / word
 
-# TTS（sherpa-onnx；Kokoro / ZipVoice 双引擎）—— 默认禁用
+# TTS —— 默认禁用（sherpa-onnx Kokoro/ZipVoice；GPU 构建默认 tensa VoxCPM2，另有 IndexTTS-2.5）
 # 启用: 置 enabled: true + 放模型到 ./models/tts/<model_id>/
 #   - Kokoro（标准多音色）: kokoro-multi-lang-v1_1/（103 音色；lexicon 组合 us-en+zh，不含 gb-en）
 #   - ZipVoice（零样本克隆，中英）: zipvoice-distill-int8-zh-en-emilia/ + vocos_24khz.onnx（vocoder 独立下载）
@@ -71,7 +73,8 @@ tts:
   max_text_length: 5000
   # tasks_db_path: "./data/tts_tasks.db"   # TTS 异步任务独立 SQLite（默认；与 STT 的 ./data/tasks.db 隔离）
   engine:
-    backend: kokoro                # TTS 引擎：kokoro（标准多音色，默认）/ zipvoice（零样本克隆）
+    # backend: kokoro              # 不写=平台默认：GPU 构建 voxcpm（tensa，48kHz）/ CPU 构建 kokoro。
+    #                              # 可填 kokoro（标准多音色）/ zipvoice（零样本克隆）/ voxcpm / indextts
     pool_size: 1                   # 引擎实例数（CPU 最优 1；多实例并发但内存×N）
     default_model: "kokoro-multi-lang-v1_1"
     default_sid: 0                 # Kokoro 默认音色 id（0-102）
