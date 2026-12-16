@@ -116,7 +116,11 @@ fn local_addr_has_port(token: &str, port: u16) -> bool {
 pub fn netstat_listener_pid(output: &str, port: u16) -> Option<String> {
     for line in output.lines() {
         let mut cols = line.split_whitespace();
-        if cols.next()? != "TCP" {
+        let Some(proto) = cols.next() else {
+            // netstat 输出开头/段间可能有空行；不能 early-return None 而跳过后续监听行。
+            continue;
+        };
+        if proto != "TCP" {
             continue;
         }
         let Some(local) = cols.next() else { continue };
@@ -682,6 +686,17 @@ mod tests {
     use super::*;
     use crate::spec::{ServiceIdentity, ServiceSpec};
     use tempfile::tempdir;
+
+    #[test]
+    fn netstat_listener_pid_skips_leading_blank_and_header_lines() {
+        // Windows `netstat -ano -p tcp` 实测以空行/表头开头；旧实现 `cols.next()?` 会在空行直接返回 None。
+        let output = "\r\nActive Connections\r\n\r\n  Proto  Local Address          Foreign Address        State           PID\r\n  TCP    0.0.0.0:8077           0.0.0.0:0              LISTENING       16920\r\n  TCP    127.0.0.1:8077         127.0.0.1:52457        TIME_WAIT       0\r\n";
+        assert_eq!(netstat_listener_pid(output, 8077).as_deref(), Some("16920"));
+        assert_eq!(netstat_listener_pid(output, 8088), None);
+        let ipv6 =
+            "\r\n  TCP    [::]:8077              [::]:0                 LISTENING       42\r\n";
+        assert_eq!(netstat_listener_pid(ipv6, 8077).as_deref(), Some("42"));
+    }
 
     #[test]
     fn local_addr_has_port_exact() {
